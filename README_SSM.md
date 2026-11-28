@@ -69,7 +69,9 @@ python run_ssm.py --init-from <dir>/best_phase1.pt --start-phase 2   # rollout p
 python run_ssm.py --holdout-models IPSL-CM6A-LR                       # unseen-ESM test
 ```
 
-**Notebook:** `notebooks/ssm_inference.ipynb` loads a checkpoint and emulates a test run, then plots GMT, regional annual means (tas and pr), monthly detail around the start, the seasonal cycle and ensemble spread against the ESM members. It also runs `evaluate.report`, the start-year robustness test and a PCA of the ESM context embeddings, with held-out ESMs marked. Set the paths in the first cell. `notebooks/make_ssm_notebook.py` regenerates it.
+**Cluster job:** `sbatch run_ssm_training.sh` trains on the 5 ESMs with ssp126 held out as test data, then runs `infer_ssm.py`. The training set includes ssp245 in place of ssp126.
+
+**Inference + notebook:** `infer_ssm.py --run-name <run>` runs every emulation the notebook needs: per-ESM ensembles, the start-year robustness runs and the ESM embeddings. It writes them to `<out-root>/models/<run>/inference/`. `notebooks/ssm_inference.ipynb` only reads those files (set `RESULTS` and `MODEL` in its first cell), and plots GMT, regional annual means (tas and pr), monthly detail around the start, the seasonal cycle and ensemble spread against the ESM members. It also shows `evaluate.report`, the start-year robustness test and a PCA of the ESM context embeddings, with held-out ESMs marked, plus an overview panel of all ESMs. Set the paths in the first cell. `notebooks/make_ssm_notebook.py` regenerates it.
 
 Python API:
 

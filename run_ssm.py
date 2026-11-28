@@ -27,12 +27,14 @@ Outputs
     <out-root>/models/<run-name>/last.pt
     <out-root>/models/<run-name>/config.json
     <out-root>/models/<run-name>/esm_ids.json     {model name: esm id}
-    <out-root>/test_data_<run-name>/<scen>_<MODEL>_emulated.npy
+    <out-root>/models/<run-name>/test_data/<scen>_<MODEL>_emulated.npy
           object array of (1 + n_tas + n_pr, T) arrays, SAME layout and length
           as the reference. Years < emulated_from_year are the real context
           (copied from the reference), later years are emulated.
-    <out-root>/test_data_<run-name>/<scen>_<MODEL>_reference.npy
-    <out-root>/test_data_<run-name>/metadata.json
+    <out-root>/models/<run-name>/test_data/<scen>_<MODEL>_reference.npy
+    <out-root>/models/<run-name>/test_data/metadata.json
+
+Run ``infer_ssm.py --run-name <run-name>`` afterwards for the notebook data.
 """
 
 from __future__ import annotations
@@ -62,7 +64,7 @@ TRAIN_SCENARIOS = [
     "flat10-from-025",
     "flat10-zec-from-025",
     "flat10-cdr-from-025",
-    "ssp126",
+    "ssp245",
     "esm-1pct-brch-1000pgc-from-025",
     "esm-1pct-brch-750PgC",
     "esm-1pct-brch-2000PgC",
@@ -72,7 +74,7 @@ TRAIN_SCENARIOS = [
     "ssp460",
     "1pctco2",
 ]
-TEST_SCENARIOS = ["ssp245"]
+TEST_SCENARIOS = ["ssp126"]          # held out of training (ssp245 trains instead)
 
 
 # --------------------------------------------------------------------------
@@ -275,7 +277,10 @@ def main() -> None:
     p.add_argument("--model-root", default=MODEL_ROOT)
     p.add_argument("--out-root", default="/hdrive/all_users/schwind/MischMasch")
     p.add_argument("--run-name", default="ssm")
-    p.add_argument("--max-members-per-scenario", type=int, default=None)
+    p.add_argument("--max-members-per-scenario", type=int, default=None,
+                   help="cap on members per (model, scenario) for TRAINING")
+    p.add_argument("--max-test-members", type=int, default=None,
+                   help="cap on test-scenario members emulated per model")
 
     g = p.add_argument_group("config overrides (default: misch_masch/ssm/config.py)")
     defaults = dict(data=SSMDataConfig(), model=SSMModelConfig(), train=SSMTrainConfig())
@@ -308,7 +313,7 @@ def main() -> None:
     esm_index: Dict[str, int] = {m: i for i, m in enumerate(models)}
     cfg = build_config(args, len(models))
     model_dir = cfg.train.out_dir
-    test_dir = os.path.join(args.out_root, f"test_data_{args.run_name}")
+    test_dir = os.path.join(args.out_root, "models", args.run_name, "test_data")
     os.makedirs(model_dir, exist_ok=True)
     os.makedirs(test_dir, exist_ok=True)
     best_path, last_path = (os.path.join(model_dir, f) for f in ("best.pt", "last.pt"))
@@ -364,7 +369,7 @@ def main() -> None:
         esm_id = ck_index.get(model)
         for sc in test_scen:
             test_sims = load_one(model, sc, args.model_root,
-                                 12 * (start_year + 1), args.max_members_per_scenario)
+                                 12 * (start_year + 1), args.max_test_members)
             if not test_sims:
                 continue
             verify_layout(test_sims, scfg, f"{model}/{sc}")
