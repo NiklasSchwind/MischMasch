@@ -31,8 +31,10 @@ python $REPO/run_ssm.py \
     --out-root $OUT \
     --run-name $RUN \
     --test-scenarios ssp126 \
-    --max-test-members 5 \
+    --members-per-gmt 1 \
     --num-workers 4
+# test data: ONE emulation per ESM member of ssp126 (all members, each driven
+# by that member's own GMT) -> as many emulated runs as the ESM has members
 
 # 2) all emulations the notebook plots (notebooks/ssm_inference.ipynb only reads these)
 python $REPO/infer_ssm.py \
