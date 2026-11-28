@@ -218,6 +218,79 @@ def test_qk_norm_checkpoint_back_compat():
     print("  pre-qk_norm checkpoints still load OK")
 
 
+def test_start_invariance_options_back_compat():
+    """Configs saved before the start-invariance options load with the old
+    behaviour; new configs get the start-invariant defaults."""
+    from misch_masch.config import Config as C
+    d = tiny_cfg().to_dict()
+    for k in ("gmt_positions", "gmt_feature_set", "use_elapsed_time_feature"):
+        d["model"].pop(k)
+    d["data"].pop("p_full_gmt_history")
+    old = C.from_dict(d)
+    assert (old.model.gmt_positions, old.model.gmt_feature_set,
+            old.model.use_elapsed_time_feature, old.data.p_full_gmt_history) == \
+        ("absolute", "legacy", True, 1.0)
+    new = C.from_dict(tiny_cfg().to_dict())
+    assert (new.model.gmt_positions, new.model.gmt_feature_set,
+            new.model.use_elapsed_time_feature) == ("relative", "start_invariant", False)
+    print("  old checkpoints keep the legacy GMT encoding; new runs are start-invariant")
+
+
+def test_start_invariant_features_forget_the_start():
+    from misch_masch.data import gmt_path_features
+    g = RNG.standard_normal(1000).astype(np.float32)
+    a = gmt_path_features(g, 999, False, "start_invariant")
+    b = gmt_path_features(g[300:], 699, False, "start_invariant")   # record starts later
+    assert np.allclose(a, b), (a, b)
+    la = gmt_path_features(g, 999, False, "legacy")
+    lb = gmt_path_features(g[300:], 699, False, "legacy")
+    assert not np.allclose(la, lb)          # the old set does depend on the start
+    print("  start-invariant path features identical for a record starting 300 yr later")
+
+
+def test_relative_positions_shift_invariant():
+    """With relative positions, prepending years only adds attention context;
+    a record whose readout sees the same years gives the same embedding."""
+    cfg = tiny_cfg()
+    assert cfg.model.gmt_positions == "relative"
+    model = build_model(cfg, n_gmt_features(cfg)).eval()
+    g = torch.randn(1, 30)
+    feats = torch.randn(1, n_gmt_features(cfg))
+    with torch.no_grad():
+        a = model.gmt_encoder(g[:, 10:], torch.tensor([19]), feats)
+        b = model.gmt_encoder(torch.cat([g[:, 10:], torch.randn(1, 7)], 1),
+                              torch.tensor([19]), feats)
+    assert torch.allclose(a, b, atol=1e-5)
+    print("  relative GMT positions OK")
+
+
+def test_history_truncation_and_context_sampling():
+    cfg = tiny_cfg(**{"data.p_full_gmt_history": 0.0, "data.val_fraction": 0.0,
+                      "train.max_steps": 4, "train.warmup_steps": 1,
+                      "train.batch_size": 4, "train.log_every": 10**9,
+                      "train.val_every": 10**9, "train.ckpt_every": 10**9,
+                      "train.out_dir": "runs/test_ctx"})
+    sims = [make_sim(40) for _ in range(3)]
+    nrm = Normalizer.fit(sims, cfg.data)
+    ds = CropDataset(sims, nrm, cfg, train=True)
+    items = [ds[i] for i in range(200)]
+    lens = [it["gmt"].shape[0] - 1 - int(it["end_year"]) for it in items]
+    assert all(l == 0 for l in lens)        # history always ends at end_year
+    full = [ds[i]["gmt"].shape[0] for i in range(len(ds) - 50, len(ds))]
+    assert min(full) < max(full)            # ...and starts at varying years
+    out = train_from_sims(sims, cfg, verbose=False)
+    s = ScenarioSampler.from_checkpoint(out["path"], device="cpu")
+    sim = sims[0]
+    ctx = sim[:, : 12 * 20]
+    ens = s.sample(sim[0, 12 * 20 :], n_members=2, steps=3, seed=0,
+                   progress=False, context=ctx)
+    assert ens.shape == (2, C, 12 * 20) and np.isfinite(ens).all()
+    ens_short = s.sample(sim[0, 12 * 20 :], n_members=2, steps=3, seed=0,
+                         progress=False, context=sim[:, : 12 * 3])
+    assert ens_short.shape == (2, C, 12 * 20)
+    print("  GMT-history truncation + sampling from a real-data context OK")
+
+
 def test_diffusion_identities():
     dif = Diffusion(200, "cosine")
     x0 = torch.randn(4, C, 96)

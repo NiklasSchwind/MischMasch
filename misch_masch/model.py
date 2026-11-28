@@ -205,6 +205,7 @@ class GMTEncoder(nn.Module):
             nn.Linear(m.cond_dim, m.cond_dim),
         )
         self.max_years = m.gmt_max_years
+        self.relative = m.gmt_positions == "relative"
 
     def forward(
         self, gmt: torch.Tensor, end_year: torch.Tensor, feats: torch.Tensor
@@ -215,7 +216,16 @@ class GMTEncoder(nn.Module):
             raise ValueError(
                 f"GMT history of {Y} years exceeds gmt_max_years={self.max_years}"
             )
-        h = self.in_proj(gmt.unsqueeze(-1)) + self.pos_proj(self.pos[:Y]).unsqueeze(0)
+        if self.relative:
+            # position = years before the readout year: independent of where
+            # the record starts. Years after end_year get clamped positions;
+            # the encoder is causal, so they cannot affect the readout.
+            j = torch.arange(Y, device=gmt.device)
+            rel = (end_year.view(B, 1) - j.view(1, Y)).clamp(0, self.max_years - 1)
+            pos = self.pos_proj(self.pos[rel])                    # (B, Y, d)
+        else:
+            pos = self.pos_proj(self.pos[:Y]).unsqueeze(0)
+        h = self.in_proj(gmt.unsqueeze(-1)) + pos
         for blk in self.blocks:
             h = blk(h)
         h = self.norm(h)

@@ -215,6 +215,7 @@ def build_config(args) -> Config:
 
     setopt(cfg.data, "window", args.window)
     setopt(cfg.data, "january_start", args.january_start)
+    setopt(cfg.data, "p_full_gmt_history", args.p_full_gmt_history)
     setopt(cfg.data, "val_fraction", args.val_fraction)
     setopt(cfg.data, "seed", args.seed)
     if window_overridden:
@@ -295,6 +296,10 @@ def main() -> None:
     g.add_argument("--january-start", dest="january_start", default=None,
                    action=argparse.BooleanOptionalAction,
                    help=f"config: {_d.january_start}")
+    g.add_argument("--p-full-gmt-history", type=float, default=None,
+                   help=f"probability of showing the GMT record from the start of "
+                        f"the run; otherwise truncated at a random year "
+                        f"(config: {_d.p_full_gmt_history})")
     g.add_argument("--d-model", type=int, default=None, help=f"config: {_m.d_model}")
     g.add_argument("--depth", type=int, default=None, help=f"config: {_m.depth}")
     g.add_argument("--n-heads", type=int, default=None, help=f"config: {_m.n_heads}")
@@ -329,6 +334,12 @@ def main() -> None:
                    help="reuse the existing checkpoint and only emulate")
     r.add_argument("--allow-cpu", action="store_true",
                    help="do not abort when device is cuda but no GPU is visible")
+    r.add_argument("--context-years", type=int, default=0,
+                   help="use the first N years of every test member as REAL "
+                        "context and emulate only the rest (e.g. 50 to start "
+                        "in 1900 from the real 1850-1899 state). 0 = old "
+                        "behaviour: the whole run is emulated, the first window "
+                        "unconditionally")
     r.add_argument("--members-per-gmt", type=int, default=5,
                    help="emulated members generated per ssp245 GMT trajectory")
     r.add_argument("--stride", type=int, default=None,
@@ -433,17 +444,22 @@ def main() -> None:
         print(f"[emulate] source member {i + 1}/{len(test_sims)} "
               f"({T} months, {T // 12} years) x {args.members_per_gmt} members",
               flush=True)
+        k = 12 * (args.context_years or 0)  # months of real context
+        if k >= T:
+            raise SystemExit(f"[fatal] --context-years {args.context_years} >= run length")
         ens = sampler.sample(
-            gmt,
+            gmt[k:],
             n_members=args.members_per_gmt,
             stride=stride,
             steps=cfg.diffusion.sample_steps,
             seed=cfg.data.seed * 1000 + i,
+            context=np.asarray(sim[:, :k]) if k else None,
         )
         for m in range(ens.shape[0]):
-            arr = np.empty((1 + n_tas + n_pr, T), dtype=np.float32)
+            arr = np.array(sim, dtype=np.float32, copy=True)
             arr[0] = gmt                       # keep the GMT row: same layout in
-            arr[1:] = ens[m]                   # and out, so emuvaluate can read it
+            arr[1:, k:] = ens[m]               # and out, so emuvaluate can read it
+                                               # (first k months = real context)
             emulated.append(arr)
             meta.append(dict(
                 index=len(emulated) - 1,
@@ -451,6 +467,7 @@ def main() -> None:
                 source_member=i,
                 emulated_member=m,
                 n_months=int(T),
+                context_years=int(args.context_years or 0),
                 seed=cfg.data.seed * 1000 + i,
             ))
     print(f"[emulate] {len(emulated)} arrays in {time.time() - t0:.1f}s")

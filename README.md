@@ -11,6 +11,12 @@ time series from a global-mean-temperature (GMT) trajectory.
 * **Probabilistic:** ensemble members differ by initial noise + ancestral
   sampling; no classifier-free guidance (deliberately)
 
+> **New:** `misch_masch/ssm/` + `run_ssm.py` -- an annual recurrent latent
+> state (GRU/LSTM + attention over earlier latents) replaces the GMT
+> transformer, years are generated one at a time by 20-year DiT infilling,
+> every emulation starts from 19 real years, multi-ESM via a CNP-style context
+> encoder or one-hot. See [README_SSM.md](README_SSM.md).
+
 ---
 
 ## Install
@@ -181,6 +187,23 @@ and max, which is what you would look at first to diagnose a collapse.
 
 If `best_step` lands in the first half of the run, the loop says so and suggests
 a shorter `max_steps`.
+
+## Starting an emulation anywhere (e.g. 1900 instead of 1850)
+
+The GMT encoder used to see records that always began at the start of a run, and several of its inputs depended on that start: absolute positions, elapsed years, cumulative GMT, the running mean since the start and the all-time peak. Starting an emulation in 1900 put all of them out of distribution. Three changes fix this. Old checkpoints keep the old behaviour automatically.
+
+| setting | default | what it does |
+|---|---|---|
+| `data.p_full_gmt_history` | `0.5` | in training, half of the GMT records are truncated to start at a random year before the crop |
+| `model.gmt_positions` | `"relative"` | a year's position = years *before* the readout year, independent of where the record starts |
+| `model.gmt_feature_set` | `"start_invariant"` | replaces cumulative GMT, the running mean and the all-time peak with 30/100-yr EMAs and a 100-yr running peak, which forget the start after a few decades |
+| `model.use_elapsed_time_feature` | `False` | drops elapsed years |
+
+At inference, `ScenarioSampler.sample(gmt_future, context=real_data)` takes real data preceding the scenario. Its GMT is prepended to the history and its last months become the clean prefix of the first window, so the run starts from the real state instead of from an unconditional first window. In the driver this is `--context-years N`: the first N years of every test member are real, the rest is emulated.
+
+```bash
+python run_access_esm.py --context-years 50     # start in 1900 from the real 1850-1899 state
+```
 
 ## Reference point for the loss
 

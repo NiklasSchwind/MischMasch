@@ -56,26 +56,52 @@ def signed_cube(x: np.ndarray) -> np.ndarray:
 N_GMT_FEATURES_BASE = 8
 
 
+def _ema(g: np.ndarray, tau: float) -> float:
+    """Exponential moving average with time scale ``tau`` years, started at
+    the first value (so the start of the record is forgotten after ~tau)."""
+    a = 1.0 / tau
+    m = float(g[0])
+    for v in g[1:]:
+        m += a * (float(v) - m)
+    return m
+
+
 def gmt_path_features(
-    gmt_annual_norm: np.ndarray, end_idx: int, use_elapsed: bool = True
+    gmt_annual_norm: np.ndarray, end_idx: int, use_elapsed: bool = True,
+    feature_set: str = "legacy",
 ) -> np.ndarray:
     """Causal summaries of the GMT path up to and including year ``end_idx``.
 
-    All inputs/outputs are in *normalised* GMT units except the two features
-    that are explicitly rescaled by 1/100.
+    All inputs/outputs are in *normalised* GMT units except the features that
+    are explicitly rescaled by 1/100.
     """
     g = gmt_annual_norm[: end_idx + 1]
     cur = g[-1]
-    feats = [
-        cur,                                  # current level
-        g[-10:].mean(),                       # 10-yr mean
-        cur - g[max(0, end_idx - 9)],         # 10-yr trend
-        cur - g[max(0, end_idx - 49)],        # 50-yr trend
-        g.mean(),                             # running mean since start
-        g.sum() / 100.0,                      # cumulative GMT (heat-uptake proxy)
-        g.max(),                              # peak so far
-        cur - g.max(),                        # overshoot depth (<= 0)
-    ]
+    if feature_set == "start_invariant":
+        peak = g[-100:].max()
+        feats = [
+            cur,                                  # current level
+            g[-10:].mean(),                       # 10-yr mean
+            cur - g[max(0, end_idx - 9)],         # 10-yr trend
+            cur - g[max(0, end_idx - 49)],        # 50-yr trend
+            _ema(g[-300:], 30.0),                 # fast "ocean" memory
+            _ema(g[-600:], 100.0),                # slow "ocean" memory
+            peak,                                 # 100-yr running peak
+            cur - peak,                           # depth below it (<= 0)
+        ]
+    elif feature_set == "legacy":
+        feats = [
+            cur,                                  # current level
+            g[-10:].mean(),                       # 10-yr mean
+            cur - g[max(0, end_idx - 9)],         # 10-yr trend
+            cur - g[max(0, end_idx - 49)],        # 50-yr trend
+            g.mean(),                             # running mean since start
+            g.sum() / 100.0,                      # cumulative GMT (heat-uptake proxy)
+            g.max(),                              # peak so far
+            cur - g.max(),                        # overshoot depth (<= 0)
+        ]
+    else:
+        raise ValueError(feature_set)
     if use_elapsed:
         feats.append((end_idx + 1) / 100.0)   # elapsed years
     return np.asarray(feats, dtype=np.float32)
@@ -325,6 +351,16 @@ class CropDataset(Dataset):
             return 0
         return int(rng.choice(self._ctx_choices))
 
+    def _sample_history_start(self, rng: np.random.Generator, x: int, end_year: int) -> int:
+        """First year of the GMT record shown to the encoder: 0 with
+        probability ``p_full_gmt_history``, else uniform between the first
+        year of the simulation and the first year of the crop."""
+        p = self.cfg.data.p_full_gmt_history
+        if p >= 1.0 or rng.random() < p:
+            return 0
+        latest = min(x // 12, end_year)
+        return 0 if latest <= 0 else int(rng.integers(0, latest + 1))
+
     def __getitem__(self, i: int):
         local, x = self.index[i]
         W = self.window
@@ -342,6 +378,7 @@ class CropDataset(Dataset):
             rng = np.random.default_rng(i + 12345)
             L = self._sample_ctx_len(rng)
         L = min(L, W - 12)
+        y0 = self._sample_history_start(rng, x, end_year)
 
         ctx = np.zeros_like(y)
         ctx_mask = np.zeros(W, dtype=np.float32)
@@ -350,8 +387,13 @@ class CropDataset(Dataset):
             ctx_mask[:L] = 1.0
 
         month_idx = ((np.arange(x, x + W) + d.start_month) % 12).astype(np.int64)
+        # the record is presented as if it began at y0; years after end_year
+        # can never influence the (causal) readout, so they are dropped too
+        gmt_hist = np.ascontiguousarray(gmt[y0 : end_year + 1])
+        end_local = end_year - y0
         feats = gmt_path_features(
-            gmt, end_year, self.cfg.model.use_elapsed_time_feature
+            gmt_hist, end_local, self.cfg.model.use_elapsed_time_feature,
+            self.cfg.model.gmt_feature_set,
         )
 
         return dict(
@@ -359,8 +401,8 @@ class CropDataset(Dataset):
             ctx=torch.from_numpy(ctx),
             ctx_mask=torch.from_numpy(ctx_mask),
             month_idx=torch.from_numpy(month_idx),
-            gmt=torch.from_numpy(gmt),
-            end_year=torch.tensor(end_year, dtype=torch.long),
+            gmt=torch.from_numpy(gmt_hist),
+            end_year=torch.tensor(end_local, dtype=torch.long),
             gmt_feats=torch.from_numpy(feats),
             esm_id=torch.tensor(self.esm_ids[local], dtype=torch.long),
         )

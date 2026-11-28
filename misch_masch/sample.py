@@ -97,8 +97,17 @@ class ScenarioSampler:
         seed: Optional[int] = None,
         area_weights: Optional[np.ndarray] = None,
         progress: bool = True,
+        context: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Emulate a scenario.
+
+        ``context``: optional REAL data preceding the scenario, shape
+        ``(1 + n_tas + n_pr, 12 * n)`` in the training layout (GMT row
+        included; column 0 = January). Its GMT is prepended to the GMT history
+        and its last months become the clean prefix of the first window, so an
+        emulation can start anywhere (e.g. 1900) from the real state instead
+        of from an unconditional first window. Only the months of
+        ``gmt_monthly`` are returned.
 
         Returns ``(n_members, n_channels, N)`` in the original physical units,
         rows ordered exactly like rows 1..116 of your input arrays.
@@ -110,9 +119,18 @@ class ScenarioSampler:
         eta = cfg.diffusion.eta if eta is None else eta
 
         g_monthly = np.asarray(gmt_monthly, dtype=np.float64).reshape(-1)
+        if g_monthly.size % 12 != 0:
+            raise ValueError(f"scenario length {g_monthly.size} must be a multiple of 12")
+        n_ctx = 0
+        if context is not None:
+            context = np.asarray(context, dtype=np.float64)
+            if context.shape[0] != d.n_rows or context.shape[1] % 12:
+                raise ValueError(f"context must be ({d.n_rows}, 12*n), got {context.shape}")
+            n_ctx = context.shape[1]
+            if g_monthly.size == 0:
+                raise ValueError("nothing to emulate after the context")
+            g_monthly = np.concatenate([context[d.gmt_row], g_monthly])
         N = g_monthly.size
-        if N % 12 != 0:
-            raise ValueError(f"scenario length {N} must be a multiple of 12")
         if N < W:
             raise ValueError(f"scenario length {N} shorter than window {W}")
         if stride % 12 != 0 and d.january_start:
@@ -128,6 +146,8 @@ class ScenarioSampler:
         C = d.n_channels
         M = n_members
         out = np.zeros((M, C, N), dtype=np.float32)      # normalised space
+        if n_ctx:
+            out[:, :, :n_ctx] = self.norm.transform_targets(context[1 : 1 + C], t0=0)[None]
 
         gen = torch.Generator(device=self.device)
         if seed is not None:
@@ -138,11 +158,17 @@ class ScenarioSampler:
         gmt_t = torch.from_numpy(gmt_annual).to(self.device).unsqueeze(0).expand(M, Y)
         esm_t = torch.full((M,), int(esm_id), dtype=torch.long, device=self.device)
 
-        starts = list(range(0, N - W + 1, stride))
-        if starts[-1] != N - W:
+        # with a real context, the first window starts so that its clean
+        # prefix is the last (W - stride) context months -- the same overlap
+        # every later window gets
+        s0 = max(0, n_ctx - (W - stride))
+        if d.january_start:
+            s0 -= s0 % 12
+        starts = list(range(s0, N - W + 1, stride))
+        if not starts or starts[-1] != N - W:
             starts.append(N - W)
 
-        filled = 0
+        filled = n_ctx
         for wi, start in enumerate(starts):
             L = int(np.clip(filled - start, 0, W - 12))
             if start + W <= filled:
@@ -159,7 +185,8 @@ class ScenarioSampler:
 
             end_year = (start + W) // 12 - 1
             feats = gmt_path_features(
-                gmt_annual, end_year, cfg.model.use_elapsed_time_feature
+                gmt_annual, end_year, cfg.model.use_elapsed_time_feature,
+                cfg.model.gmt_feature_set,
             )
             month_idx = ((np.arange(start, start + W) + self.norm.start_month) % 12)
 
@@ -196,5 +223,5 @@ class ScenarioSampler:
         # back to physical units, per member
         phys = np.stack(
             [self.norm.inverse_transform_targets(out[m], t0=0) for m in range(M)]
-        )
+        )[:, :, n_ctx:]
         return phys.astype(np.float32)

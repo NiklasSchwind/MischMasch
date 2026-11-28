@@ -51,6 +51,17 @@ class DataConfig:
     #: window of a scenario, which has no history to condition on).
     p_no_context: float = 0.20
 
+    # ---- GMT history truncation (start-invariance augmentation) ----
+    #: probability that the GMT history handed to the encoder starts at the
+    #: FIRST year of the simulation. Otherwise it starts at a random year
+    #: between the first year of the simulation and the first year of the
+    #: crop, and is presented as if the record began there (positions and
+    #: path features computed on the truncated record). Without this the
+    #: encoder only ever sees records that begin at the start of a run, so an
+    #: emulation started in e.g. 1900 is out of distribution. 1.0 = old
+    #: behaviour.
+    p_full_gmt_history: float = 0.5
+
     # ---- splitting ----
     val_fraction: float = 0.15
     seed: int = 0
@@ -73,6 +84,8 @@ class DataConfig:
             raise ValueError(f"data.p_no_context must be in [0, 1], got {self.p_no_context}")
         if not 0.0 <= self.val_fraction < 1.0:
             raise ValueError(f"data.val_fraction must be in [0, 1), got {self.val_fraction}")
+        if not 0.0 <= self.p_full_gmt_history <= 1.0:
+            raise ValueError("data.p_full_gmt_history must be in [0, 1]")
 
         cl = sorted({int(c) for c in self.context_lengths})
         cl = [c for c in cl if 0 < c <= self.window - 12]
@@ -124,7 +137,19 @@ class ModelConfig:
     #: forcings that GMT alone does not explain (volcanoes, aerosols) but
     #: makes the model slightly more "calendar aware" and less purely
     #: path-driven.  Set False if you want conditioning on GMT path only.
-    use_elapsed_time_feature: bool = True
+    #: NOTE: now False by default -- it is one of the features that tie the
+    #: model to where the record starts.
+    use_elapsed_time_feature: bool = False
+    #: "relative": position of a year = years BEFORE the readout year (the
+    #: same no matter where the record starts). "absolute": years since the
+    #: first year handed to the encoder (old behaviour).
+    gmt_positions: str = "relative"
+    #: "start_invariant": level, 10-yr mean, 10/50-yr trends, 30/100-yr
+    #: exponential moving averages, 100-yr running peak and depth below it --
+    #: all forget the start of the record after a few decades.
+    #: "legacy": the old set (cumulative GMT and running mean since the start
+    #: of the record, all-time peak), which depends on where the record starts.
+    gmt_feature_set: str = "start_invariant"
 
     cond_dim: int = 512
     #: hook for later multi-ESM training; leave at 1 for a single model.
@@ -224,6 +249,10 @@ class Config:
                 f"model.gmt_d_model ({m.gmt_d_model}) must be divisible by "
                 f"model.gmt_heads ({m.gmt_heads})"
             )
+        if m.gmt_positions not in ("relative", "absolute"):
+            raise ValueError(f"model.gmt_positions: {m.gmt_positions!r}")
+        if m.gmt_feature_set not in ("start_invariant", "legacy"):
+            raise ValueError(f"model.gmt_feature_set: {m.gmt_feature_set!r}")
         if m.n_esm < 1:
             raise ValueError(f"model.n_esm must be >= 1, got {m.n_esm}")
         if self.diffusion.schedule not in ("cosine", "linear"):
@@ -256,6 +285,9 @@ class Config:
             f"  context     : {cl[0]}..{cl[-1]} step 12 ({len(cl)} lengths), "
             f"p_no_context={d.p_no_context}",
             f"  pr transform: {d.pr_transform}",
+            f"  gmt history : full with p={d.p_full_gmt_history:g}, else truncated; "
+            f"positions={m.gmt_positions}, features={m.gmt_feature_set}, "
+            f"elapsed={m.use_elapsed_time_feature}",
             f"  denoiser    : d_model={m.d_model} depth={m.depth} heads={m.n_heads} "
             f"qk_norm={m.qk_norm}",
             f"  gmt encoder : d_model={m.gmt_d_model} depth={m.gmt_depth} "
@@ -284,8 +316,17 @@ class Config:
             # checkpoint predates QK-norm; keep its architecture so its state
             # dict still loads instead of failing on missing keys
             model_d["qk_norm"] = False
+        if d.get("model") is not None:
+            # checkpoints from before the start-invariance options: keep the
+            # behaviour they were trained with
+            model_d.setdefault("gmt_positions", "absolute")
+            model_d.setdefault("gmt_feature_set", "legacy")
+            model_d.setdefault("use_elapsed_time_feature", True)
+        data_d = dict(d.get("data", {}))
+        if d.get("data") is not None:
+            data_d.setdefault("p_full_gmt_history", 1.0)
         return cls(
-            data=DataConfig(**{**asdict(DataConfig()), **d.get("data", {})}),
+            data=DataConfig(**{**asdict(DataConfig()), **data_d}),
             model=ModelConfig(**{**asdict(ModelConfig()), **model_d}),
             diffusion=DiffusionConfig(
                 **{**asdict(DiffusionConfig()), **d.get("diffusion", {})}
