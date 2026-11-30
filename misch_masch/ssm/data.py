@@ -36,14 +36,68 @@ from .config import SSMConfig, SSMDataConfig
 # --------------------------------------------------------------------------
 
 
-def forcing_features(gmt_norm: np.ndarray, names: Sequence[str]) -> np.ndarray:
-    """Per-year forcing features of a normalised annual GMT *segment*.
+def state_layout(names: Sequence[str]):
+    """Slow states the features need: (sorted EMA time scales, needs peak).
+    The state vector is [ema_tau for tau in taus] + ([peak] if needs peak)."""
+    taus = sorted({int(n[3:]) for n in names if n.startswith(("ema", "gap"))
+                   and n[3:].isdigit()})
+    return taus, any(n in ("peak", "below_peak") for n in names)
 
-    Only depends on the segment itself (``dgmt`` is 0 in its first year), so
-    the same features come out no matter where in a run the segment starts.
+
+def n_state(names: Sequence[str]) -> int:
+    taus, peak = state_layout(names)
+    return len(taus) + int(peak)
+
+
+def slow_state(gmt_norm: np.ndarray, names: Sequence[str], year: int) -> np.ndarray:
+    """True slow state just BEFORE ``year`` (computed over the whole record);
+    for year 0 the equilibrium state at the first value."""
+    taus, peak = state_layout(names)
+    g = np.asarray(gmt_norm, dtype=np.float64)
+    if year <= 0:
+        return np.full(len(taus) + int(peak), g[0], np.float32)
+    nm = [f"ema{t}" for t in taus] + (["peak"] if peak else [])
+    return forcing_features(g[:year], nm)[-1]
+
+
+def _state_table(gmt_norm: np.ndarray, names: Sequence[str]) -> np.ndarray:
+    """(L, n_state): row s = true slow state just before year s."""
+    taus, peak = state_layout(names)
+    g = np.asarray(gmt_norm, dtype=np.float64)
+    nm = [f"ema{t}" for t in taus] + (["peak"] if peak else [])
+    if not nm:
+        return np.zeros((g.size, 0), np.float32)
+    f = forcing_features(g, nm)
+    return np.concatenate([np.full((1, len(nm)), g[0], np.float32), f[:-1]], 0)
+
+
+def forcing_features(gmt_norm: np.ndarray, names: Sequence[str],
+                     ramp_years: Optional[int] = None) -> np.ndarray:
+    """Per-year forcing features of a normalised annual GMT record.
+
+    Everything is computed causally over the record as given: ``dgmt`` is 0
+    in its first year, the moving averages ``ema<N>`` start at its first value
+    (equilibrium assumption) and ``peak`` is the maximum since its start. Pass
+    the whole record from the start of the run (piControl / 1850) to get the
+    right slow states. ``avail`` is 1 (history known) unless ``ramp_years``
+    is given (record start = unknown history): then min(k + 1, H) / H.
     Returns ``(L, len(names))`` float32.
     """
-    g = np.asarray(gmt_norm, dtype=np.float32)
+    g = np.asarray(gmt_norm, dtype=np.float64)
+    L = g.size
+    cache = {}
+
+    def ema(tau: int) -> np.ndarray:
+        if tau not in cache:
+            m = np.empty(L)
+            if L:
+                m[0] = g[0]
+                a = 1.0 / max(tau, 1)
+                for k in range(1, L):
+                    m[k] = m[k - 1] + a * (g[k] - m[k - 1])
+            cache[tau] = m
+        return cache[tau]
+
     cols = []
     for n in names:
         if n == "gmt":
@@ -52,9 +106,76 @@ def forcing_features(gmt_norm: np.ndarray, names: Sequence[str]) -> np.ndarray:
             dg = np.zeros_like(g)
             dg[1:] = g[1:] - g[:-1]
             cols.append(10.0 * dg)
+        elif n.startswith("ema"):
+            cols.append(ema(int(n[3:])))
+        elif n.startswith("gap"):
+            cols.append(g - ema(int(n[3:])))
+        elif n == "trend50":
+            cols.append(g - g[np.maximum(np.arange(L) - 49, 0)])
+        elif n == "peak":
+            cols.append(np.maximum.accumulate(g) if L else g)
+        elif n == "below_peak":
+            cols.append(g - (np.maximum.accumulate(g) if L else g))
+        elif n == "avail":
+            cols.append(np.ones(L) if ramp_years is None else
+                        np.minimum(np.arange(1, L + 1), ramp_years) / ramp_years)
         else:
             raise ValueError(n)
-    return np.stack(cols, axis=-1).astype(np.float32)
+    return np.stack(cols, axis=-1).astype(np.float32) if cols else np.zeros((L, 0), np.float32)
+
+
+def forcing_features_torch(g: torch.Tensor, names: Sequence[str],
+                           init: Optional[torch.Tensor] = None,
+                           ramp_years: int = 300) -> torch.Tensor:
+    """Forcing features of a GMT segment whose HISTORY IS UNKNOWN.
+
+    g: (B, L) normalised annual GMT. ``init``: (B, n_state) slow state just
+    before the segment (from the state estimator); None = naive (equilibrium
+    at the first value, as :func:`forcing_features` on the segment alone).
+    ``dgmt`` is 0 and ``trend50`` reaches back only to the segment start;
+    ``avail`` ramps as min(k + 1, H) / H. Returns (B, L, F).
+    """
+    B, L = g.shape
+    taus, has_peak = state_layout(names)
+    g = g.float()
+    if init is None:
+        init = g[:, :1].expand(B, len(taus) + int(has_peak))
+    init = init.float()
+    ema = {}
+    for i, tau in enumerate(taus):
+        a = 1.0 / max(tau, 1)
+        m = init[:, i]
+        out = []
+        for k in range(L):
+            m = m + a * (g[:, k] - m)
+            out.append(m)
+        ema[tau] = torch.stack(out, 1)
+    peak = None
+    if has_peak:
+        peak = torch.cummax(torch.maximum(g, init[:, -1:]), dim=1).values
+    k = torch.arange(L, device=g.device)
+    cols = []
+    for n in names:
+        if n == "gmt":
+            cols.append(g)
+        elif n == "dgmt":
+            cols.append(10.0 * torch.cat([torch.zeros_like(g[:, :1]), g[:, 1:] - g[:, :-1]], 1))
+        elif n.startswith("ema"):
+            cols.append(ema[int(n[3:])])
+        elif n.startswith("gap"):
+            cols.append(g - ema[int(n[3:])])
+        elif n == "trend50":
+            cols.append(g - g[:, (k - 49).clamp(min=0)])
+        elif n == "peak":
+            cols.append(peak)
+        elif n == "below_peak":
+            cols.append(g - peak)
+        elif n == "avail":
+            cols.append((torch.minimum(k + 1, torch.tensor(ramp_years, device=g.device))
+                         .float() / ramp_years).expand(B, L))
+        else:
+            raise ValueError(n)
+    return torch.stack(cols, -1)
 
 
 def to_year_blocks(y_norm: np.ndarray) -> np.ndarray:
@@ -135,6 +256,7 @@ class SegmentDataset(Dataset):
         train: bool = True,
         fixed_years: Optional[int] = None,
         segments_per_sim: Optional[int] = None,
+        known_history: Optional[Sequence[bool]] = None,
     ):
         d = cfg.data
         self.cfg = cfg
@@ -146,7 +268,10 @@ class SegmentDataset(Dataset):
 
         self.Y: List[np.ndarray] = []         # (n_years, C, 12) normalised
         self.G: List[np.ndarray] = []         # (n_years,) normalised GMT
+        self.F: List[np.ndarray] = []         # (n_years, F) features over the whole record
+        self.S: List[np.ndarray] = []         # (n_years, n_state) true slow states
         self.esm: List[int] = []
+        self.known: List[bool] = []           # does the run start from equilibrium?
         self.source: List[int] = []           # index into the original sims
         n_short = 0
         for gi in sim_indices:
@@ -159,7 +284,12 @@ class SegmentDataset(Dataset):
             y = normalizer.transform_targets(sim[1 : 1 + d.n_channels], t0=0)
             self.Y.append(to_year_blocks(y))
             self.G.append(normalizer.transform_gmt(normalizer.annual_gmt(sim, d.gmt_row)))
+            if d.features_from_record_start:
+                self.F.append(forcing_features(self.G[-1], d.forcing_features))
+            # slow state just before every year (row s = before year s)
+            self.S.append(_state_table(self.G[-1], d.forcing_features))
             self.esm.append(0 if esm_ids is None else int(esm_ids[gi]))
+            self.known.append(True if known_history is None else bool(known_history[gi]))
             self.source.append(int(gi))
         if n_short:
             warnings.warn(f"SegmentDataset: skipped {n_short} simulation(s) shorter "
@@ -192,7 +322,30 @@ class SegmentDataset(Dataset):
         K = int(rng.integers(1, k_max + 1))
         return s, ctx + K
 
-    def _esm_context(self, rng: np.random.Generator, sim: int, s: int):
+    def _features(self, sim: int, s: int, L: int) -> np.ndarray:
+        """Forcing features of years s .. s+L-1 of a simulation."""
+        if self.cfg.data.features_from_record_start:
+            return np.ascontiguousarray(self.F[sim][s : s + L])
+        return forcing_features(self.G[sim][s : s + L], self.cfg.data.forcing_features)
+
+    def _esm_chunk(self, src: int, st: int):
+        d = self.cfg.data
+        Le_req = d.esm_ctx_years
+        Le = min(Le_req, self.n_years(src) - st)
+        y = self.Y[src][st : st + Le]
+        if d.esm_chunk_local_features:
+            f = forcing_features(self.G[src][st : st + Le], d.forcing_features,
+                                 ramp_years=d.history_ramp_years)
+        else:
+            f = self._features(src, st, Le)
+        if Le < Le_req:                       # pad by repetition (rare)
+            reps = int(np.ceil(Le_req / Le))
+            y = np.concatenate([y] * reps)[:Le_req]
+            f = np.concatenate([f] * reps)[:Le_req]
+        return np.ascontiguousarray(y), np.ascontiguousarray(f)
+
+    def _esm_context(self, rng: np.random.Generator, sim: int, s: int,
+                     force_other: bool = False):
         """(simulation, start year) of the chunk the ESM encoder sees.
 
         Default: the last ``esm_ctx_years`` years of the segment's own context.
@@ -203,7 +356,7 @@ class SegmentDataset(Dataset):
         d = self.cfg.data
         Le = d.esm_ctx_years
         own = s + d.ctx_years - Le
-        if own >= 0 and rng.random() >= d.p_esm_ctx_other:
+        if not force_other and own >= 0 and rng.random() >= d.p_esm_ctx_other:
             return sim, own
         pool = self.esm_pool.get(self.esm[sim], [])
         others = [k for k in pool if k != sim] or pool
@@ -217,22 +370,27 @@ class SegmentDataset(Dataset):
         rng = (np.random.default_rng() if self.train
                else np.random.default_rng(self.cfg.data.seed * 100_003 + i))
         s, L = self._segment(rng, self.n_years(sim))
-        names = self.cfg.data.forcing_features
         y = self.Y[sim][s : s + L]
-        f = forcing_features(self.G[sim][s : s + L], names)
-        src, st = self._esm_context(rng, sim, s)
-        Le = min(self.cfg.data.esm_ctx_years, self.n_years(src) - st)
-        y_esm = self.Y[src][st : st + Le]
-        f_esm = forcing_features(self.G[src][st : st + Le], names)
-        if Le < self.cfg.data.esm_ctx_years:      # pad by repetition (rare)
-            reps = int(np.ceil(self.cfg.data.esm_ctx_years / Le))
-            y_esm = np.concatenate([y_esm] * reps)[: self.cfg.data.esm_ctx_years]
-            f_esm = np.concatenate([f_esm] * reps)[: self.cfg.data.esm_ctx_years]
+        f = self._features(sim, s, L)
+        y_esm, f_esm = self._esm_chunk(*self._esm_context(rng, sim, s))
+        # a second, independent chunk of the same ESM (neural-process term of
+        # the gaussian ESM latent)
+        y_esm2, f_esm2 = self._esm_chunk(*self._esm_context(rng, sim, s, force_other=True))
+        d = self.cfg.data
+        if not self.known[sim] and d.features_from_record_start:
+            # the run's own history is unknown (warm start): its full-record
+            # slow states are wrong, so the model always gets truncated ones
+            f = forcing_features(self.G[sim][s : s + L], d.forcing_features,
+                                 ramp_years=d.history_ramp_years)
+        state0 = self.S[sim][s]
         return dict(
             y=torch.from_numpy(np.ascontiguousarray(y)),
             f=torch.from_numpy(f),
-            y_esm=torch.from_numpy(np.ascontiguousarray(y_esm)),
-            f_esm=torch.from_numpy(np.ascontiguousarray(f_esm)),
+            g=torch.from_numpy(np.ascontiguousarray(self.G[sim][s : s + L])),
+            state0=torch.from_numpy(state0),
+            known=torch.tensor(self.known[sim]),
+            y_esm=torch.from_numpy(y_esm), f_esm=torch.from_numpy(f_esm),
+            y_esm2=torch.from_numpy(y_esm2), f_esm2=torch.from_numpy(f_esm2),
             esm_id=torch.tensor(self.esm[sim], dtype=torch.long),
             start=torch.tensor(s, dtype=torch.long),
         )
@@ -250,18 +408,25 @@ def collate_segments(batch: List[dict]) -> dict:
     Fn = batch[0]["f"].shape[-1]
     y = torch.zeros(B, L, C, M)
     f = torch.zeros(B, L, Fn)
+    g = torch.zeros(B, L)
     valid = torch.zeros(B, L, dtype=torch.bool)
     n_valid = torch.zeros(B, dtype=torch.long)
     for i, b in enumerate(batch):
         n = b["y"].shape[0]
         y[i, :n] = b["y"]
         f[i, :n] = b["f"]
+        g[i, :n] = b["g"]
+        g[i, n:] = b["g"][-1]                 # pad with the last value
         valid[i, :n] = True
         n_valid[i] = n
     return dict(
-        y=y, f=f, valid=valid, n_valid=n_valid,
+        y=y, f=f, g=g, valid=valid, n_valid=n_valid,
+        state0=torch.stack([b["state0"] for b in batch]),
+        known=torch.stack([b["known"] for b in batch]),
         y_esm=torch.stack([b["y_esm"] for b in batch]),
         f_esm=torch.stack([b["f_esm"] for b in batch]),
+        y_esm2=torch.stack([b["y_esm2"] for b in batch]),
+        f_esm2=torch.stack([b["f_esm2"] for b in batch]),
         esm_id=torch.stack([b["esm_id"] for b in batch]),
         start=torch.stack([b["start"] for b in batch]),
     )

@@ -27,7 +27,16 @@ cells.append(code("""# ---------------- configuration ----------------
 REPO         = ".."                                   # repo root (for misch_masch.evaluate)
 RESULTS      = "/hdrive/all_users/schwind/MischMasch/models/ssm_5esm/inference"
 MODEL        = "ACCESS-ESM1-5"                        # ESM to look at in detail
-PLOT_REGIONS = [0, 10, 20, 40]                        # indices into the tas / pr regions"""))
+PLOT_REGIONS = [0, 10, 20, 40]                        # indices into the tas / pr regions
+TREND_START  = 165                                    # first year of the trend period (165 = 2015 for runs from 1850)
+SMOOTH       = 11                                     # running-mean window (years) for the path-dependence plots
+# runs to compare on regional trends. Values: an infer_ssm.py output directory,
+# or an emuvaluate-style *_emulated.npy (old model; *_reference.npy next to it is used)
+COMPARE = {
+    # "SSM ACCESS-only (best)":   "/hdrive/all_users/schwind/MischMasch/models/ssm_access/inference",
+    # "SSM ACCESS-only (phase 1)": "/hdrive/all_users/schwind/MischMasch/models/ssm_access/inference_phase1",
+    # "old transformer":           "/hdrive/all_users/schwind/MischMasch/test_data/ssp126_emulated.npy",
+}"""))
 
 cells.append(code("""import json, os, sys
 sys.path.insert(0, os.path.abspath(REPO))
@@ -165,7 +174,67 @@ cells.append(code("""# summary diagnostics on the emulated period (see misch_mas
 evaluate.report(emu[:, :, 12 * start:], ref[:, :, 12 * start:], n_tas,
                 gmt_monthly=sim[0, 12 * start:])"""))
 
-cells.append(md("## 3. Start-year robustness\nThe same run emulated from different start years (context = the years just before each start). The curves should follow the ESM wherever they overlap. The transformer version failed this test when started in 1900."))
+cells.append(md("""### Regional trends
+Linear trend per region over the trend period, emulator ensemble mean vs ESM ensemble mean. The slope of the fit says whether the emulator damps (< 1) or amplifies (> 1) the forced trends. If the run was emulated with `--rnn-teacher-forcing`, the same is shown with the RNN reading the real years. If the model has a forced-mean head, its trend is shown too."""))
+cells.append(code("""def trends(x, y0, y1):
+    \"\"\"Per-region linear trend (per century) of annual means over years y0..y1-1.\"\"\"
+    a = annual(x)[..., y0:y1]
+    t = np.arange(a.shape[-1]) - (a.shape[-1] - 1) / 2
+    return 100 * (a * t).sum(-1) / (t ** 2).sum()
+
+def trend_stats(e, r):
+    rmse = float(np.sqrt(np.mean((e - r) ** 2)))
+    slope = float((e * r).sum() / (r * r).sum())
+    corr = float(np.corrcoef(e, r)[0, 1])
+    return rmse, slope, corr
+
+y0, y1 = max(TREND_START, start), Y
+variants = {"emulator": emu}
+if "emu_tf" in z: variants["RNN reads real years"] = z["emu_tf"]
+fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+for ax, (off, n, lab, sc) in zip(axes, [(0, n_tas, "tas [K/century]", 1.0),
+                                        (n_tas, n_pr, "pr [mm/day/century]", PR)]):
+    r = trends(ref[:, off:off + n].mean(0), y0, y1) * sc
+    lim = [r.min(), r.max()]
+    for (name, x), c, mk in zip(variants.items(), [EMU, "#6a4ce2"], ["o", "^"]):
+        e = trends(x[:, off:off + n].mean(0), y0, y1) * sc
+        rm, sl, co = trend_stats(e, r)
+        ax.scatter(r, e, s=18, color=c, marker=mk, edgecolor="white", linewidth=0.5,
+                   label=f"{name}: rmse {rm:.3g}, slope {sl:.2f}, r {co:.2f}")
+        lim = [min(lim[0], e.min()), max(lim[1], e.max())]
+    if "forced" in z:
+        e = trends(z["forced"][off:off + n][None].mean(0), y0, y1) * sc
+        rm, sl, co = trend_stats(e, r)
+        ax.scatter(r, e, s=14, color="#00b894", marker="s", edgecolor="white", linewidth=0.5,
+                   label=f"forced-mean head: rmse {rm:.3g}, slope {sl:.2f}")
+        lim = [min(lim[0], e.min()), max(lim[1], e.max())]
+    ax.plot(lim, lim, color="#999999", lw=0.8, ls="--")
+    ax.set(title=f"regional trends, years {y0}-{y1 - 1}", xlabel=f"ESM {lab}", ylabel=f"emulator {lab}")
+    ax.legend(loc="upper left")
+fig.tight_layout(); plt.show()"""))
+
+cells.append(md("""### Path dependence
+Each region's annual value (running mean over `SMOOTH` years) plotted against GMT (smoothed the same way). The warming and cooling branches of an overshoot only coincide if the response has no path dependence; the emulator's loops should match the ESM's."""))
+cells.append(code("""def smooth(a, w=SMOOTH):
+    k = np.ones(w) / w
+    return np.apply_along_axis(lambda v: np.convolve(v, k, mode="valid"), -1, a)
+
+g = smooth(sim[0, ::12])
+fig, axes = plt.subplots(2, len(PLOT_REGIONS), figsize=(3.2 * len(PLOT_REGIONS), 5.6), squeeze=False)
+for row, (off, sc, lab) in enumerate([(0, 1.0, "tas"), (n_tas, PR, "pr [mm/day]")]):
+    for ax, i in zip(axes[row], PLOT_REGIONS):
+        r = smooth(annual(ref[:, off + i]).mean(0)) * sc
+        e = smooth(annual(emu[:, off + i]).mean(0)) * sc
+        s0 = max(start, TREND_START) - SMOOTH // 2
+        ax.plot(g[s0:], r[s0:], color=REF, lw=1.6, label="ESM")
+        ax.plot(g[s0:], e[s0:], color=EMU, lw=1.6, label="emulator")
+        ax.scatter([g[-1]], [r[-1]], color=REF, s=14); ax.scatter([g[-1]], [e[-1]], color=EMU, s=14)
+        ax.set(title=f"{lab.split()[0]} {rname(i)}", xlabel="GMT (smoothed)")
+    axes[row, 0].set_ylabel(lab)
+axes[0, 0].legend(); fig.tight_layout(); plt.show()"""))
+
+cells.append(md("""## 3. Start-year robustness
+The same run emulated from different start years (context = the years just before each start). Solid lines: slow states from the run's GMT history. Dashed lines (models trained with history truncation): history **unknown**, so the slow states are estimated from the 19 context years only, which is the true "start from anywhere" test. All curves should follow the ESM wherever they overlap. The transformer version failed this test when started in 1900."""))
 cells.append(code("""starts, rob = z["robust_starts"], z["robust_annual"]          # (S, Nr, C, Y)
 fig, ax = plt.subplots(figsize=(9, 3))
 r = annual(ref[:, :n_tas]).mean(1)
@@ -175,12 +244,64 @@ shades = ["#257de0", "#6a4ce2", "#00b894", "#ee7fac"]
 for c, st, e in zip(shades, starts, rob):
     m = e[:, :n_tas].mean(1)                                 # (Nr, Y), NaN before st
     ax.plot(years[st:], m[:, st:].T, color=c, lw=0.6, alpha=0.5)
-    ax.plot(years[st:], m[:, st:].mean(0), color=c, lw=1.8, label=f"emulator from year {st}")
-    ax.axvline(st, color=c, lw=0.8, ls="--")
+    ax.plot(years[st:], m[:, st:].mean(0), color=c, lw=1.8, label=f"from year {st} (history)")
+    ax.axvline(st, color=c, lw=0.8, ls=":")
+if "robust_annual_estimate" in z:
+    for c, st, e in zip(shades, starts, z["robust_annual_estimate"]):
+        m = e[:, :n_tas].mean(1)
+        ax.plot(years[st:], m[:, st:].mean(0), color=c, lw=1.6, ls="--",
+                label=f"from year {st} (history unknown)")
 ax.set(title="start-year robustness: mean over tas regions", xlabel="year index", ylabel="tas")
-ax.legend(ncol=2); plt.show()"""))
+ax.legend(ncol=2); plt.show()
 
-cells.append(md("## 4. ESM embedding\nEvery non-overlapping `esm_ctx_years` chunk of a few runs per ESM, embedded by the context encoder and projected on its first two principal components. Training ESMs should form separate clusters. A held-out ESM should land in its own spot, ideally near the ESMs it resembles, rather than on top of one training ESM."))
+if "state_est" in z:
+    print("slow-state estimator (from the 19 context years) vs truth, physical GMT units:")
+    labs = [str(l) for l in z["state_labels"]]
+    print(f"{'start':>6s} " + " ".join(f"{l:>15s}" for l in labs))
+    for st, est, tru in zip(starts, z["state_est"], z["state_true"]):
+        print(f"{st:6d} " + " ".join(f"{a_:7.3f}/{b_:7.3f}" for a_, b_ in zip(est, tru)))
+    print("(estimate/truth)")"""))
+
+cells.append(md("""## 4. Comparing runs
+Regional-trend error of several runs, e.g. the ACCESS-only SSM, its phase-1 checkpoint and the old transformer model (entries in `COMPARE`). Lower RMSE is better. A slope near 1 means forced trends are neither damped nor amplified."""))
+cells.append(code("""def load_run(path, model=MODEL):
+    \"\"\"-> (emulated (N, C, T), reference (R, C, T), first emulated year).\"\"\"
+    if path.endswith(".npy"):
+        e = list(np.load(path, allow_pickle=True)); r = list(np.load(path.replace("_emulated", "_reference"), allow_pickle=True))
+        T_ = min(a.shape[1] for a in e + r)
+        return (np.stack([a[1:, :T_] for a in e]), np.stack([a[1:, :T_] for a in r]), 0)
+    m = json.load(open(os.path.join(path, "meta.json")))
+    zz = np.load(os.path.join(path, m["files"][model]))
+    return zz["emu"], zz["ref"], int(zz["start"])
+
+runs = {"this run": (emu, ref, start)}
+for name, path in COMPARE.items():
+    try:
+        runs[name] = load_run(path)
+    except Exception as ex:
+        print(f"[skip] {name}: {ex}")
+if len(runs) > 1:
+    rows = []
+    for name, (e_, r_, st_) in runs.items():
+        Y_ = min(e_.shape[-1], r_.shape[-1]) // 12
+        a, b = max(TREND_START, st_), Y_
+        res = [name]
+        for off, n, sc in [(0, n_tas, 1.0), (n_tas, n_pr, PR)]:
+            res += trend_stats(trends(e_[:, off:off + n, :12 * Y_].mean(0), a, b) * sc,
+                               trends(r_[:, off:off + n, :12 * Y_].mean(0), a, b) * sc)
+        rows.append(res)
+    print(f"{'run':<34s} {'tas rmse':>9s} {'slope':>6s} {'r':>5s}   {'pr rmse':>9s} {'slope':>6s} {'r':>5s}")
+    for r_ in rows:
+        print(f"{r_[0]:<34s} {r_[1]:9.3f} {r_[2]:6.2f} {r_[3]:5.2f}   {r_[4]:9.4f} {r_[5]:6.2f} {r_[6]:5.2f}")
+    fig, axes = plt.subplots(1, 2, figsize=(9, 0.5 + 0.45 * len(rows)))
+    for ax, col, lab in zip(axes, [1, 4], ["tas trend RMSE [K/century]", "pr trend RMSE [mm/day/century]"]):
+        ax.barh([r_[0] for r_ in rows], [r_[col] for r_ in rows], color=EMU, height=0.6)
+        ax.invert_yaxis(); ax.set(xlabel=lab); ax.grid(axis="y", visible=False)
+    axes[1].set_yticklabels([]); fig.tight_layout(); plt.show()
+else:
+    print("add runs to COMPARE in the configuration cell to compare them")"""))
+
+cells.append(md("## 5. ESM embedding\nEvery non-overlapping `esm_ctx_years` chunk of a few runs per ESM, embedded by the context encoder and projected on its first two principal components. Training ESMs should form separate clusters. A held-out ESM should land in its own spot, ideally near the ESMs it resembles, rather than on top of one training ESM."))
 cells.append(code("""if "embeddings" not in meta["files"]:
     print("no embeddings saved (esm_mode without context encoder?)")
 else:
@@ -215,6 +336,22 @@ else:
         for n, p in meta["identity_head"].items():
             top = max(p, key=p.get)
             print(f"  {n:<16s} -> {top} ({p[top]:.0%})")"""))
+
+cells.append(md("## 6. New ESMs sampled from the prior\nOnly for a gaussian ESM latent emulated with `--prior-samples K`: each thin line is a NEW ESM drawn from the prior, driven by the same GMT and context. They should spread across the range of the training ESMs, neither collapsing onto one nor leaving it."))
+cells.append(code("""if "emu_prior" not in z:
+    print("no prior samples saved (needs esm_latent='gaussian' and infer_ssm.py --prior-samples K)")
+else:
+    fig, ax = plt.subplots(figsize=(9, 3))
+    for m in models:
+        zm = load(m)
+        r = annual(zm["ref"][:, :n_tas]).mean((0, 1))
+        ax.plot(np.arange(r.size), r, color=REF, lw=1.0, alpha=0.6)
+    pr_ = annual(z["emu_prior"][:, :n_tas]).mean(1)
+    ax.plot(years[start:], pr_[:, start:].T, color=EMU, lw=0.8, alpha=0.7)
+    ax.plot([], [], color=REF, label="training ESMs (ensemble means)")
+    ax.plot([], [], color=EMU, label=f"{pr_.shape[0]} prior-sampled ESMs")
+    ax.set(title="mean over tas regions", xlabel="year index", ylabel="tas"); ax.legend()
+    plt.show()"""))
 
 nb = nbf.v4.new_notebook()
 nb["cells"] = cells

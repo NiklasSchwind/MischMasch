@@ -116,7 +116,7 @@ def test_segments():
         starts.append(s)
         lens.append(L)
     frac0 = np.mean(np.asarray(starts) == 0)
-    assert 0.15 < frac0 < 0.5, frac0              # p_sim_start=0.25 + uniform hits
+    assert 0.35 < frac0 < 0.7, frac0              # p_sim_start=0.5 + uniform hits
     assert max(starts) > 15, "starts never go deep into the run"
     cfg1 = tiny_cfg(**{"data.p_sim_start": 1.0})
     ds1 = SegmentDataset(sims, nrm, cfg1)
@@ -227,7 +227,8 @@ def test_esm_identity_loss():
     ds = SegmentDataset(sims, nrm, cfg, esm_ids=[i % 3 for i in range(6)])
     out = teacher_forcing_loss(model, dif, collate_segments([ds[i] for i in range(6)]), cfg)
     assert out["esm_ce"] is not None and 0 <= out["esm_acc"] <= 1
-    assert torch.isclose(out["loss"], out["diff"] + 0.5 * out["esm_ce"])
+    st = cfg.train.state_loss_weight * out["state"] if out["state"] is not None else 0.0
+    assert torch.isclose(out["loss"], out["metric"] + 0.5 * out["esm_ce"] + st)
     out["loss"].backward()
     assert model.esm_classifier.weight.grad.abs().sum() > 0
     assert model.ctx_encoder.phi[0].weight.grad.abs().sum() > 0
@@ -247,7 +248,7 @@ def test_esm_identity_loss():
                        "train.esm_id_loss_weight": 0.0})
     out0 = teacher_forcing_loss(build_ssm(cfg0), dif,
                                 collate_segments([ds[i] for i in range(3)]), cfg0)
-    assert out0["esm_ce"] is None and out0["loss"] is out0["diff"]
+    assert out0["esm_ce"] is None
     print(f"  ESM-identity loss wired in and learnable (ce {ce.item():.3f})")
 
 
@@ -396,6 +397,293 @@ def test_early_stop_moves_on_to_phase_2():
     ck = torch.load(out["best_path"], weights_only=False)
     assert ck["phase"] == 2 and ck["extra"]["val_kind"] == "rollout"
     print("  phase-1 early stop -> phase 2, best.pt reselected on rollout loss")
+
+
+def test_path_features():
+    from misch_masch.ssm.data import forcing_features as ff
+    g = np.r_[np.zeros(50), np.linspace(0, 3, 100), np.linspace(3, 1, 100)].astype(np.float32)
+    names = ("gmt", "dgmt", "ema30", "ema300", "gap30", "trend50", "peak", "below_peak")
+    f = ff(g, names)
+    col = {n: f[:, i] for i, n in enumerate(names)}
+    assert np.allclose(col["ema30"][:50], 0) and col["ema30"][149] < g[149]   # lags warming
+    assert col["ema300"][-1] < col["ema30"][-1] or col["ema30"][-1] < g[149]
+    assert np.isclose(col["peak"][-1], 3.0, atol=1e-5) and col["below_peak"][-1] < -1.9
+    assert np.isclose(col["trend50"][120], g[120] - g[71])
+    # same GMT at the end of warming vs the end of cooling, different slow states
+    k_up = int(np.argmin(np.abs(g[50:150] - 1.0))) + 50
+    assert abs(col["gap30"][k_up] - col["gap30"][-1]) > 0.3
+    # dataset slices the WHOLE-record features
+    cfg = tiny_cfg()
+    assert cfg.data.features_from_record_start
+    sims = [make_sim(40) for _ in range(2)]
+    nrm = Normalizer.fit(sims, cfg.data)
+    ds = SegmentDataset(sims, nrm, cfg)
+    it = ds[3]
+    s0, L = int(it["start"]), it["y"].shape[0]
+    full = ff(nrm.transform_gmt(sims[ds.source[ds.sim_of(3)]][0, ::12]), cfg.data.forcing_features)
+    assert np.allclose(it["f"].numpy(), full[s0 : s0 + L])
+    print(f"  path features (EMAs, gaps, trend, peak) over the whole record "
+          f"({cfg.data.n_forcing} features)")
+
+
+def test_v1_config_and_checkpoint_load_as_v1():
+    import json
+    d = tiny_cfg().to_dict()
+    for k in ("forcing_features", "features_from_record_start", "p_short_prefix",
+              "prefix_noise", "min_prefix_years", "esm_ctx_years", "p_esm_ctx_other"):
+        d["data"].pop(k)
+    for k in ("esm_latent", "esm_prior", "forced_head", "residual_diffusion"):
+        d["model"].pop(k)
+    for k in ("bptt_years", "forced_loss_weight", "esm_kl_weight", "esm_np_kl_weight",
+              "esm_id_loss_weight"):
+        d["train"].pop(k)
+    c = SSMConfig.from_dict(json.loads(json.dumps(d)))
+    assert c.data.forcing_features == ("gmt", "dgmt") and not c.data.features_from_record_start
+    assert not c.model.forced_head and not c.model.residual_diffusion
+    assert c.model.esm_latent == "point" and c.train.bptt_years == 0
+    assert c.data.p_short_prefix == 0 and c.data.prefix_noise == 0
+    # a v1-shaped model builds, saves and loads through the sampler
+    from misch_masch.ssm.train import EMA, save_checkpoint
+    sims = [make_sim(30) for _ in range(2)]
+    nrm = Normalizer.fit(sims, c.data)
+    m = build_ssm(c)
+    assert m.forced is None and not m.residual
+    path = os.path.join(OUT, "v1.pt")
+    save_checkpoint(path, m, EMA(m), nrm, c, 0, 1)
+    smp = SSMSampler.from_checkpoint(path, device="cpu")
+    out = smp.emulate_sim(sims[0], n_members=2, steps=2, seed=0, progress=False)
+    assert out.shape == (2, C, 12 * (30 - c.data.ctx_years))
+    print("  v1 configs/checkpoints load with v1 behaviour")
+
+
+def test_residual_and_forced_head():
+    cfg = tiny_cfg(**{"model.esm_mode": "none"})
+    assert cfg.model.forced_head and cfg.model.residual_diffusion
+    sims = [make_sim(30) for _ in range(3)]
+    nrm = Normalizer.fit(sims, cfg.data)
+    model, dif = _wake(build_ssm(cfg)), Diffusion(100)
+    torch.nn.init.normal_(model.forced.net[-1].weight, std=0.05)
+    ds = SegmentDataset(sims, nrm, cfg)
+    b = collate_segments([ds[i] for i in range(4)])
+    out = teacher_forcing_loss(model, dif, b, cfg)
+    assert out["forced"] is not None
+    assert torch.isclose(out["metric"], out["diff"] + cfg.train.forced_loss_weight * out["forced"])
+    # the diffusion loss must NOT train the forced head (residual uses a detached mean)
+    model.zero_grad()
+    out["diff"].backward()
+    g = model.forced.net[-1].weight.grad
+    assert g is None or g.abs().sum() == 0
+    # ... the forced loss must
+    model.zero_grad()
+    teacher_forcing_loss(model, dif, b, cfg)["forced"].backward()
+    assert model.forced.net[-1].weight.grad.abs().sum() > 0
+    assert model.rnn.cell.weight_hh.grad.abs().sum() > 0       # shapes the latent too
+    print("  forced-mean head: own loss trains head + RNN, diffusion sees residuals")
+
+
+def test_short_prefix_drops_years():
+    from misch_masch.ssm.model import infill_loss
+    cfg = tiny_cfg(**{"model.esm_mode": "none", "data.p_short_prefix": 1.0,
+                      "data.min_prefix_years": 4, "data.prefix_noise": 0.0})
+    model, dif = _wake(build_ssm(cfg)).eval(), Diffusion(100)     # eval: no dropout
+    W = cfg.data.window
+    x0 = torch.randn(3, C, W)
+    H = torch.randn(3, cfg.data.window_years, cfg.model.d_hidden)
+    l1 = infill_loss(model, dif, x0, H, None, torch.Generator().manual_seed(0), augment=True)
+    x0b = x0.clone()
+    x0b[:, :, :12] += 5.0                     # first year: dropped (prefix = last 4 of 5)
+    l2 = infill_loss(model, dif, x0b, H, None, torch.Generator().manual_seed(0), augment=True)
+    assert torch.isclose(l1, l2), (l1, l2)
+    x0c = x0.clone()
+    x0c[:, :, 12:24] += 5.0                   # second year: part of the prefix
+    l3 = infill_loss(model, dif, x0c, H, None, torch.Generator().manual_seed(0), augment=True)
+    assert not torch.isclose(l1, l3)
+    print("  shortened DiT prefix: dropped years carry no information")
+
+
+def test_tbptt_same_forward():
+    cfg = tiny_cfg(**{"model.esm_mode": "none"})
+    model = build_ssm(cfg)
+    y = torch.randn(2, 30, C, 12)
+    Fe = model.embed_forcing(torch.randn(2, 30, cfg.data.n_forcing))
+    H1, _ = model.rnn.run(y, Fe, None)
+    H2, _ = model.rnn.run(y, Fe, None, detach_every=7)
+    assert torch.allclose(H1, H2, atol=1e-6)
+    # with truncation, the last year's latent has no gradient path to year 0's input
+    y0 = y.clone().requires_grad_(True)
+    H3, _ = model.rnn.run(y0, Fe.detach(), None, detach_every=7)
+    (H3[:, -1] * torch.randn_like(H3[:, -1])).sum().backward()  # (LayerNorm: plain sum ~ const)
+    assert y0.grad[:, 0].abs().sum() == 0 and y0.grad[:, -2].abs().sum() > 0
+    print("  truncated BPTT: identical forward, gradients cut")
+
+
+def test_gaussian_esm_latent():
+    sims = [make_sim(30, offset=4.0 * (i % 3)) for i in range(6)]
+    esm = [i % 3 for i in range(6)]
+    for prior, np_w in (("standard", 0.0), ("hierarchical", 0.1)):
+        cfg = tiny_cfg(**{"model.esm_mode": "context", "model.esm_latent": "gaussian",
+                          "model.esm_prior": prior, "model.d_esm": 8, "model.n_esm": 3,
+                          "train.esm_np_kl_weight": np_w, "train.esm_kl_weight": 0.01})
+        nrm = Normalizer.fit(sims, cfg.data)
+        model, dif = _wake(build_ssm(cfg)), Diffusion(100)
+        ds = SegmentDataset(sims, nrm, cfg, esm_ids=esm)
+        out = teacher_forcing_loss(model, dif, collate_segments([ds[i] for i in range(6)]), cfg)
+        assert out["esm_kl"] is not None and torch.isfinite(out["esm_kl"])
+        assert (out["esm_np_kl"] is not None) == (np_w > 0)
+        out["loss"].backward()
+        assert model.ctx_encoder.phi[0].weight.grad.abs().sum() > 0
+        if prior == "hierarchical":
+            assert model.esm_centres.weight.grad.abs().sum() > 0
+        z = model.sample_prior(5)
+        assert z.shape == (5, 8)
+    print("  gaussian ESM latent: KL, hierarchical prior, NP term, prior sampling")
+
+
+def test_gaussian_training_and_esm_sampling():
+    cfg = tiny_cfg(**{"train.out_dir": os.path.join(OUT, "run_gauss"),
+                      "data.val_fraction": 0.34, "model.esm_mode": "context",
+                      "model.esm_latent": "gaussian", "model.esm_prior": "hierarchical",
+                      "model.d_esm": 8, "model.n_esm": 2, "train.esm_np_kl_weight": 0.01})
+    sims = [make_sim(40, offset=0.0 if i % 2 else 2.0) for i in range(6)]
+    out = _train(cfg, sims, [i % 2 for i in range(6)])
+    s = SSMSampler.from_checkpoint(out["best_path"], device="cpu")
+    sim = sims[0]
+    kw = dict(n_members=3, steps=2, seed=1, progress=False)
+    a = s.emulate_sim(sim, esm_sample="mean", **kw)
+    p = s.emulate_sim(sim, esm_sample="posterior", **kw)
+    n = s.emulate_sim(sim, esm_sample="prior", **kw)
+    zz = s.emulate_sim(sim, esm_z=np.zeros(8), **kw)
+    for name, x in (("posterior", p), ("prior", n), ("explicit z", zz)):
+        assert x.shape == a.shape and np.isfinite(x).all()
+        assert np.abs(x - a).max() > 0, f"{name} sampling had no effect"
+    ens, forced = s.emulate_sim(sim, return_forced=True, **kw)
+    assert forced.shape == ens.shape and np.isfinite(forced).all()
+    tf = s.emulate_sim(sim, rnn_teacher_forcing=True, **kw)
+    assert tf.shape == a.shape and np.abs(tf - a).max() > 0
+    print("  gaussian latent trains; mean / posterior / prior / explicit z sampling, "
+          "forced fields and RNN-teacher-forced diagnostic OK")
+
+
+def test_scenario_sampling_weights():
+    from misch_masch.ssm.train import _sim_weights
+    cfg = tiny_cfg()
+    sims = [make_sim(30) for _ in range(4)]
+    nrm = Normalizer.fit(sims, cfg.data)
+    ds = SegmentDataset(sims, nrm, cfg, sim_indices=[0, 1, 2, 3])
+    w0 = _sim_weights(ds, cfg, False)
+    w1 = _sim_weights(ds, cfg, False, extra=[1, 1, 3, 1])
+    assert np.isclose(w1[2] / w1[0], 3 * w0[2] / w0[0])
+    print("  scenario up-weighting OK")
+
+
+def test_unknown_history_features():
+    from misch_masch.ssm.data import (_state_table, forcing_features as ff,
+                                      forcing_features_torch as fft)
+    names = SSMConfig().data.forcing_features
+    assert "avail" in names
+    g = np.cumsum(RNG.standard_normal(120)) * 0.1
+    T = _state_table(g, names)
+    seg = g[40:100]
+    # naive torch == numpy on the segment alone (ramp)
+    a = ff(seg, names, ramp_years=300)
+    b = fft(torch.tensor(seg)[None], names, None, 300)[0].numpy()
+    assert np.allclose(a, b, atol=1e-5)
+    # with the TRUE initial state the slow features equal the full-record ones
+    full = ff(g, names)[40:100]
+    c = fft(torch.tensor(seg)[None], names, torch.tensor(T[40])[None], 300)[0].numpy()
+    slow = [i for i, n in enumerate(names) if n.startswith(("ema", "gap")) or "peak" in n]
+    assert np.allclose(full[:, slow], c[:, slow], atol=1e-5)
+    ia = names.index("avail")
+    assert np.all(full[:, ia] == 1) and np.isclose(c[0, ia], 1 / 300)
+    print("  unknown-history features: naive and true-init recursions match numpy")
+
+
+def test_truncation_branch_and_warm_starts():
+    from misch_masch.ssm.train import _segment_forcing
+    sims = [make_sim(40) for _ in range(4)]
+    cfg = tiny_cfg(**{"data.p_truncate_history": 1.0, "model.esm_mode": "none"})
+    nrm = Normalizer.fit(sims, cfg.data)
+    model = build_ssm(cfg)
+    ia = cfg.data.forcing_features.index("avail")
+    ds = SegmentDataset(sims, nrm, cfg)
+    b = collate_segments([ds[i] for i in range(6)])
+    f, st, _ = _segment_forcing(model, b, cfg, None, train=True)
+    assert st is not None and torch.isfinite(st)
+    assert torch.all(f[:, 0, ia] < 0.01)                      # all truncated: ramp
+    cfg0 = tiny_cfg(**{"data.p_truncate_history": 0.0, "model.esm_mode": "none"})
+    f0, _, _ = _segment_forcing(build_ssm(cfg0), b, cfg0, None, train=True)
+    assert torch.equal(f0, b["f"])                            # known history: untouched
+    # warm-start runs: always truncated, never supervise the estimator
+    dsw = SegmentDataset(sims, nrm, cfg0, known_history=[False] * 4)
+    bw = collate_segments([dsw[i] for i in range(4)])
+    assert torch.all(bw["f"][:, 0, ia] < 0.01)
+    fw, stw, _ = _segment_forcing(build_ssm(cfg0), bw, cfg0, None, train=True)
+    assert stw is None and torch.all(fw[:, 0, ia] < 0.01)
+    # the ESM encoder's chunks always use chunk-local features
+    assert torch.all(b["f_esm"][:, 0, ia] < 0.01)
+    print("  truncation branch, warm-start runs and chunk-local ESM features OK")
+
+
+def test_state_estimator_learns_disequilibrium():
+    """Fields that carry a lagged (ocean-like) response let the estimator
+    recover the slow state far better than the naive 'equilibrium' guess."""
+    cfg = tiny_cfg(**{"model.esm_mode": "none", "data.ctx_years": 6,
+                      "data.esm_ctx_years": 6, "data.min_prefix_years": 1})
+    sims = []
+    for k in range(8):
+        n = 120
+        g = np.r_[np.zeros(20), np.linspace(0, 3 + k * 0.3, 60), np.linspace(3 + k * 0.3, 1, 40)]
+        g = g + 0.05 * RNG.standard_normal(n)
+        lag = np.zeros(n)
+        for t in range(1, n):
+            lag[t] = lag[t - 1] + (g[t] - lag[t - 1]) / 30
+        sim = np.empty((1 + C, 12 * n))
+        sim[0] = np.repeat(g, 12)
+        sim[1 : 1 + N_TAS] = np.repeat(lag, 12)[None] * np.linspace(0.5, 2, N_TAS)[:, None] \
+            + 0.1 * RNG.standard_normal((N_TAS, 12 * n))
+        sim[1 + N_TAS :] = np.abs(RNG.standard_normal((N_PR, 12 * n))) * 3e-6
+        sims.append(sim)
+    nrm = Normalizer.fit(sims, cfg.data)
+    ds = SegmentDataset(sims, nrm, cfg, train=True)
+    model = build_ssm(cfg)
+    opt = torch.optim.Adam(model.state_est.parameters(), lr=2e-3)
+    ctx = cfg.data.ctx_years
+    for step in range(300):
+        b = collate_segments([ds[i] for i in RNG.integers(0, len(ds), 32)])
+        est = model.estimate_state(b["y"][:, :ctx], b["g"][:, :ctx])
+        loss = ((est - b["state0"]) ** 2).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+    b = collate_segments([ds[i] for i in RNG.integers(0, len(ds), 256)])
+    with torch.no_grad():
+        est = model.estimate_state(b["y"][:, :ctx], b["g"][:, :ctx])
+    naive = b["g"][:, :1].expand_as(b["state0"])
+    e_est = ((est - b["state0"]) ** 2).mean().item()
+    e_nai = ((naive - b["state0"]) ** 2).mean().item()
+    assert e_est < 0.5 * e_nai, (e_est, e_nai)
+    print(f"  state estimator learns the slow state (mse {e_est:.3f} vs naive {e_nai:.3f})")
+
+
+def test_start_anywhere_inference():
+    cfg = tiny_cfg(**{"train.out_dir": os.path.join(OUT, "run_hist"), "model.esm_mode": "none",
+                      "data.val_fraction": 0.0})
+    sims = [make_sim(40) for _ in range(3)]
+    out = train_ssm(sims, cfg, verbose=False)
+    s = SSMSampler.from_checkpoint(out["path"], device="cpu")
+    sim = sims[0]
+    kw = dict(start_year=20, n_members=2, steps=2, seed=0, progress=False)
+    h = s.emulate_sim(sim, slow_state="history", **kw)
+    e = s.emulate_sim(sim, slow_state="estimate", **kw)
+    n = s.emulate_sim(sim, slow_state="naive", **kw)
+    assert h.shape == e.shape == n.shape and np.isfinite(e).all()
+    assert np.abs(h - e).max() > 0 and np.abs(e - n).max() > 0
+    # "estimate" only uses the context: changing earlier years changes nothing
+    sim2 = sim.copy()
+    sim2[:, : 12 * 10] += 3.0
+    assert np.allclose(s.emulate_sim(sim2, slow_state="estimate", **kw), e)
+    assert np.abs(s.emulate_sim(sim2, slow_state="history", **kw) - h).max() > 0
+    labels, est, tru = s.state_check(sim, 20)
+    assert len(labels) == est.size == tru.size and labels[-1] == "peak"
+    print("  inference from context only (slow_state='estimate') independent of earlier years")
 
 
 if __name__ == "__main__":

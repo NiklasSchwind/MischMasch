@@ -39,8 +39,8 @@ from ..data import Normalizer
 from ..diffusion import Diffusion
 from ..train import EMA
 from .config import SSMConfig
-from .data import SegmentDataset, check_sims, collate_segments
-from .model import (MischMaschSSM, build_ssm, infill_loss, sample_year,
+from .data import SegmentDataset, check_sims, collate_segments, forcing_features_torch
+from .model import (MischMaschSSM, build_ssm, gaussian_kl, infill_loss, sample_year,
                     years_to_window)
 
 
@@ -88,14 +88,18 @@ def stratified_group_split(
     return tr, va
 
 
-def _sim_weights(ds: SegmentDataset, cfg: SSMConfig, balance: bool) -> np.ndarray:
+def _sim_weights(ds: SegmentDataset, cfg: SSMConfig, balance: bool,
+                 extra: Optional[Sequence[float]] = None) -> np.ndarray:
     """Per-simulation sampling weight: proportional to the number of distinct
-    segment positions, normalised within each ESM if ``balance``."""
+    segment positions, times ``extra[original sim index]`` (e.g. to upweight
+    overshoot scenarios), normalised within each ESM if ``balance``."""
     if ds.fixed_years is not None:
         w = np.array([ds.n_years(s) - ds.fixed_years + 1 for s in range(ds.n_sims)], float)
     else:
         w = np.array([ds.n_years(s) - cfg.data.ctx_years for s in range(ds.n_sims)], float)
     w = np.maximum(w, 1.0)
+    if extra is not None:
+        w = w * np.asarray([float(extra[src]) for src in ds.source])
     if balance:
         esm = np.asarray(ds.esm)
         for e in np.unique(esm):
@@ -103,8 +107,9 @@ def _sim_weights(ds: SegmentDataset, cfg: SSMConfig, balance: bool) -> np.ndarra
     return w / w.sum()
 
 
-def make_train_loader(ds: SegmentDataset, cfg: SSMConfig, device) -> DataLoader:
-    w_sim = _sim_weights(ds, cfg, cfg.train.balance_esms)
+def make_train_loader(ds: SegmentDataset, cfg: SSMConfig, device,
+                      sim_weights: Optional[Sequence[float]] = None) -> DataLoader:
+    w_sim = _sim_weights(ds, cfg, cfg.train.balance_esms, sim_weights)
     w = torch.as_tensor(np.tile(w_sim, ds.seg_per_sim), dtype=torch.double)
     sampler = WeightedRandomSampler(w, num_samples=len(ds), replacement=True)
     nw = cfg.train.num_workers
@@ -158,51 +163,144 @@ def _noisy_input(y: torch.Tensor, cfg: SSMConfig, train: bool, generator=None) -
     return y + torch.randn(y.shape, device=y.device, generator=generator) * sig.view(B, 1, 1, 1)
 
 
-def _esm(model: MischMaschSSM, batch: dict, cfg: SSMConfig):
-    """ESM embedding from the batch's ESM-context chunk, plus the auxiliary
-    ESM-identity cross-entropy on its context-encoder part."""
-    e, e_ctx = model.esm_embedding(batch["y_esm"], batch["f_esm"], batch.get("esm_id"),
-                                   return_ctx=True)
-    aux = None
+def _esm(model: MischMaschSSM, batch: dict, cfg: SSMConfig, train: bool = True,
+         generator: Optional[torch.Generator] = None):
+    """ESM embedding from the batch's ESM-context chunk(s), plus the auxiliary
+    terms: ESM-identity cross-entropy (on the context part / posterior mean)
+    and, for a gaussian latent, the KL to the prior and the neural-process KL.
+    Returns ``(e, aux)`` with aux a dict of tensors (possibly empty)."""
+    aux: Dict[str, torch.Tensor] = {}
+    if model.esm_mode == "none":
+        return None, aux
+    t = cfg.train
+    esm_id = batch.get("esm_id")
+    if model.gaussian:
+        if t.esm_np_kl_weight > 0:
+            y2 = torch.stack([batch["y_esm"], batch["y_esm2"]], 1)
+            f2 = torch.stack([batch["f_esm"], batch["f_esm2"]], 1)
+            mu, lv = model.context_posterior(y2, f2)            # q(z | 2 chunks)
+            mu_c, lv_c = model.context_posterior(batch["y_esm"], batch["f_esm"])
+            aux["np_kl"] = gaussian_kl(mu, lv, mu_c, lv_c).mean()
+        else:
+            mu, lv = model.context_posterior(batch["y_esm"], batch["f_esm"])
+        B = mu.shape[0]
+        z = (mu + (0.5 * lv).exp() * torch.randn(mu.shape, device=mu.device,
+                                                generator=generator)) if train else mu
+        pm, plv = model.prior_params(esm_id if model.hierarchical else None, B, mu.device)
+        kl = gaussian_kl(mu, lv, pm, plv).mean()
+        if model.hierarchical and esm_id is not None:
+            kl = kl + 0.5 * (model.esm_centres(esm_id).float() ** 2).sum(-1).mean()
+        aux["kl"] = kl
+        e_ctx = mu
+        e = z
+        if model.esm_table is not None:
+            e = e + model.esm_table(esm_id).to(e.dtype)
+    else:
+        e, e_ctx = model.esm_embedding(batch["y_esm"], batch["f_esm"], esm_id,
+                                       return_ctx=True)
     if (e_ctx is not None and model.esm_classifier is not None
-            and "esm_id" in batch and cfg.train.esm_id_loss_weight > 0):
+            and esm_id is not None and t.esm_id_loss_weight > 0):
         logits = model.esm_classifier(e_ctx).float()
-        aux = dict(ce=F.cross_entropy(logits, batch["esm_id"]),
-                   acc=(logits.argmax(-1) == batch["esm_id"]).float().mean())
+        aux["ce"] = F.cross_entropy(logits, esm_id)
+        aux["acc"] = (logits.argmax(-1) == esm_id).float().mean()
     return e, aux
 
 
-def _pack(diff: torch.Tensor, aux, cfg: SSMConfig) -> dict:
-    out = dict(loss=diff, diff=diff, esm_ce=None, esm_acc=None)
-    if aux is not None:
-        out.update(loss=diff + cfg.train.esm_id_loss_weight * aux["ce"],
-                   esm_ce=aux["ce"], esm_acc=aux["acc"])
-    return out
+def _segment_forcing(model: MischMaschSSM, batch: dict, cfg: SSMConfig,
+                     e: Optional[torch.Tensor], train: bool,
+                     generator: Optional[torch.Generator] = None):
+    """Forcing features of the segment, with the unknown-history branch.
+
+    With probability data.p_truncate_history (always for runs whose history
+    is unknown) the slow states are re-initialised at the segment start --
+    from the state estimator, else naively -- and ``avail`` ramps from 0.
+    Also returns the estimator's supervised loss (on runs with known history).
+    """
+    f = batch["f"]
+    d = cfg.data
+    if not d.features_from_record_start or "g" not in batch:
+        return f, None, None
+    ctx = d.ctx_years
+    y, g, known = batch["y"], batch["g"], batch["known"]
+    B = y.shape[0]
+    state_loss, init, naive_loss = None, None, None
+    if model.state_est is not None:
+        y_in = _noisy_input(y[:, :ctx], cfg, train, generator)        # same noise as the RNN input
+        est = model.estimate_state(y_in, g[:, :ctx], e)               # (B, n_state)
+        if known.any():
+            s0 = batch["state0"].float()
+            state_loss = ((est - s0) ** 2)[known].mean()
+            # reference: the naive "equilibrium at the first year" guess
+            naive_loss = ((g[:, :1].float() - s0) ** 2)[known].mean().detach()
+        init = est.detach()
+    trunc = ~known
+    if d.p_truncate_history > 0:
+        trunc = trunc | (_rand((B,), y.device, generator) < d.p_truncate_history)
+    if trunc.any():
+        f_tr = forcing_features_torch(g, d.forcing_features, init, d.history_ramp_years)
+        f = torch.where(trunc[:, None, None], f_tr.to(f.dtype), f)
+    return f, state_loss, naive_loss
+
+
+def _pack(diff: torch.Tensor, forced: Optional[torch.Tensor], aux: dict,
+          cfg: SSMConfig) -> dict:
+    """Combine the loss terms. ``metric`` (diffusion + weighted forced-mean
+    loss) is what validation selects on; ``loss`` adds the regularisers."""
+    t = cfg.train
+    metric = diff if forced is None else diff + t.forced_loss_weight * forced
+    loss = metric
+    if "ce" in aux:
+        loss = loss + t.esm_id_loss_weight * aux["ce"]
+    if "kl" in aux:
+        loss = loss + t.esm_kl_weight * aux["kl"]
+    if "np_kl" in aux:
+        loss = loss + t.esm_np_kl_weight * aux["np_kl"]
+    if aux.get("state") is not None:
+        loss = loss + t.state_loss_weight * aux["state"]
+    return dict(loss=loss, metric=metric, diff=diff, forced=forced, state=aux.get("state"),
+                state_naive=aux.get("state_naive"),
+                esm_ce=aux.get("ce"), esm_acc=aux.get("acc"),
+                esm_kl=aux.get("kl"), esm_np_kl=aux.get("np_kl"))
 
 
 def teacher_forcing_loss(model: MischMaschSSM, diffusion: Diffusion, batch: dict,
                          cfg: SSMConfig, train: bool = True,
                          generator: Optional[torch.Generator] = None) -> dict:
-    """Returns dict(loss, diff, esm_ce, esm_acc); ``loss`` is what to optimise."""
+    """Returns dict(loss, metric, diff, forced, esm_*); ``loss`` is what to
+    optimise."""
     y, f, n_valid = batch["y"], batch["f"], batch["n_valid"]
-    B = y.shape[0]
+    B, L = y.shape[:2]
     dev = y.device
     ctx, nt = cfg.data.ctx_years, cfg.data.n_dit_targets
 
-    e, aux = _esm(model, batch, cfg)
+    e, aux = _esm(model, batch, cfg, train, generator)
+    f, aux["state"], aux["state_naive"] = _segment_forcing(model, batch, cfg, e, train,
+                                                           generator)
     Fe = model.embed_forcing(f)
-    H, _ = model.rnn.run(_noisy_input(y, cfg, train, generator), Fe, e)
+    H, _ = model.rnn.run(_noisy_input(y, cfg, train, generator), Fe, e,
+                         detach_every=cfg.train.bptt_years if train else 0)
+
+    mu = model.forced_mean(H, Fe, e)                                 # (B, L, C, 12)
+    forced = None
+    if mu is not None:
+        valid = (torch.arange(L, device=dev)[None] < n_valid[:, None]).float()
+        se = ((mu.float() - y.float()) ** 2).mean(dim=(2, 3))         # (B, L)
+        forced = (se * valid).sum() / valid.sum().clamp(min=1.0)
 
     span = (n_valid - ctx).clamp(min=1).float()                     # (B,)
     k = ctx + (_rand((B, nt), dev, generator) * span[:, None]).long()
     k = torch.minimum(k, (n_valid - 1)[:, None])                     # (B, nt)
     idx = k[..., None] + torch.arange(-ctx, 1, device=dev)           # (B, nt, Yw)
     b = torch.arange(B, device=dev)[:, None, None]
-    Yw = y[b, idx].flatten(0, 1)                                     # (B*nt, Yw, C, 12)
+    Yw = y[b, idx]
+    if model.residual:
+        Yw = Yw - mu.detach().to(Yw.dtype)[b, idx]
+    Yw = Yw.flatten(0, 1)                                            # (B*nt, Yw, C, 12)
     Hw = H[b, idx].flatten(0, 1)                                     # (B*nt, Yw, dh)
     e_rep = e.repeat_interleave(nt, dim=0) if e is not None else None
-    diff = infill_loss(model, diffusion, years_to_window(Yw), Hw, e_rep, generator)
-    return _pack(diff, aux, cfg)
+    diff = infill_loss(model, diffusion, years_to_window(Yw), Hw, e_rep, generator,
+                       augment=train)
+    return _pack(diff, forced, aux, cfg)
 
 
 def rollout_loss(model: MischMaschSSM, diffusion: Diffusion, batch: dict,
@@ -210,7 +308,7 @@ def rollout_loss(model: MischMaschSSM, diffusion: Diffusion, batch: dict,
                  generator: Optional[torch.Generator] = None) -> dict:
     """Generate ``rollout_years`` years, feed them to the RNN, score the next
     real year. ``batch`` comes from a fixed-length SegmentDataset.
-    Returns dict(loss, diff, esm_ce, esm_acc)."""
+    Returns the same dict as :func:`teacher_forcing_loss`."""
     t = cfg.train
     ctx, R = cfg.data.ctx_years, t.rollout_years
     y, f = batch["y"], batch["f"]
@@ -219,29 +317,40 @@ def rollout_loss(model: MischMaschSSM, diffusion: Diffusion, batch: dict,
     L_min = ctx + R + 1
     Lp = L_min + int(_rand((1,), dev, generator).item() * (Lr - L_min + 1))
     Lp = min(Lp, Lr)
-    y, f = y[:, :Lp], f[:, :Lp]
     T0, tgt = Lp - R - 1, Lp - 1
 
-    e, aux = _esm(model, batch, cfg)
+    e, aux = _esm(model, batch, cfg, train, generator)
+    f, aux["state"], aux["state_naive"] = _segment_forcing(model, batch, cfg, e, train,
+                                                           generator)
+    y, f = y[:, :Lp], f[:, :Lp]
     Fe = model.embed_forcing(f)
     y_in = _noisy_input(y, cfg, train, generator)
-    H_pref, state = model.rnn.run(y_in[:, :T0], Fe[:, :T0], e)
+    H_pref, state = model.rnn.run(y_in[:, :T0], Fe[:, :T0], e,
+                                  detach_every=t.bptt_years if train else 0)
     Hs = list(H_pref.unbind(1))
+    mu_pref = model.forced_mean(H_pref, Fe[:, :T0], e)
+    Ms = list(mu_pref.unbind(1)) if mu_pref is not None else [None] * T0
     gen: Dict[int, torch.Tensor] = {}
     use_gen_ctx = t.rollout_dit_context == "generated"
 
     def ctx_years(k):
-        return torch.stack([gen[j] if (use_gen_ctx and j in gen) else y[:, j]
-                            for j in range(k - ctx, k)], dim=1)
+        yrs = []
+        for j in range(k - ctx, k):
+            yj = gen[j] if (use_gen_ctx and j in gen) else y[:, j]
+            if model.residual:
+                yj = yj - Ms[j].detach().to(yj.dtype)
+            yrs.append(yj)
+        return torch.stack(yrs, dim=1)
 
     was_training = model.dit.training
     for k in range(T0, tgt + 1):
         y_prev = gen.get(k - 1, y_in[:, k - 1])
         state, h = model.rnn.step(state, y_prev, Fe[:, k], e)
         Hs.append(h)
+        Ms.append(model.forced_mean(h, Fe[:, k], e))
         if k < tgt:
             model.dit.eval()
-            gen[k] = sample_year(
+            r = sample_year(
                 model, diffusion, ctx_years(k).detach(),
                 torch.stack(Hs[k - ctx : k + 1], dim=1).detach(),
                 e.detach() if e is not None else None,
@@ -249,34 +358,52 @@ def rollout_loss(model: MischMaschSSM, diffusion: Diffusion, batch: dict,
                 x0_clip=cfg.diffusion.x0_clip, generator=generator,
             ).float().reshape(B, y.shape[2], 12)
             model.dit.train(was_training)
+            gen[k] = r + Ms[k].detach().float() if model.residual else r
 
-    x0 = years_to_window(torch.cat([ctx_years(tgt), y[:, tgt : tgt + 1]], dim=1))
+    y_t = y[:, tgt]
+    if model.residual:
+        y_t = y_t - Ms[tgt].detach().to(y_t.dtype)
+    x0 = years_to_window(torch.cat([ctx_years(tgt), y_t[:, None]], dim=1))
     Hw = torch.stack(Hs[tgt - ctx : tgt + 1], dim=1)
-    return _pack(infill_loss(model, diffusion, x0, Hw, e, generator), aux, cfg)
+    forced = None
+    if Ms[tgt] is not None:
+        forced = ((Ms[tgt].float() - y[:, tgt].float()) ** 2).mean()
+    diff = infill_loss(model, diffusion, x0, Hw, e, generator, augment=train)
+    return _pack(diff, forced, aux, cfg)
 
 
 @torch.no_grad()
-def validate(model, diffusion, loaders, cfg, device, kind: str = "tf", acc_out=None):
-    """Deterministic validation of the DIFFUSION loss (the ESM-identity term is
-    not part of the selection metric); returns (balanced mean, {esm: loss}).
-    If ``acc_out`` is a dict it receives {esm: ESM-identity accuracy}."""
+def validate(model, diffusion, loaders, cfg, device, kind: str = "tf", acc_out=None,
+             parts_out=None):
+    """Deterministic validation of the selection metric (diffusion loss +
+    weighted forced-mean loss; the regularisers are not part of it). Returns
+    (balanced mean, {esm: metric}). ``acc_out`` receives {esm: ESM-identity
+    accuracy}; ``parts_out`` the balanced means of diff / forced / esm_kl."""
     model.eval()
     fn = teacher_forcing_loss if kind == "tf" else rollout_loss
-    per = {}
+    per, parts = {}, {}
     for esm, loader in loaders.items():
         g = torch.Generator(device=device).manual_seed(1234)
         tot, acc, n = 0.0, 0.0, 0
+        sums: Dict[str, float] = {}
         for batch in loader:
             out = fn(model, diffusion, _to_device(batch, device), cfg,
                      train=False, generator=g)
-            tot += out["diff"].item()
+            tot += out["metric"].item()
             if out["esm_acc"] is not None:
                 acc += out["esm_acc"].item()
+            for key in ("diff", "forced", "esm_kl", "state", "state_naive"):
+                if out[key] is not None:
+                    sums[key] = sums.get(key, 0.0) + out[key].item()
             n += 1
         per[esm] = tot / max(n, 1)
+        for key, v in sums.items():
+            parts.setdefault(key, []).append(v / max(n, 1))
         if acc_out is not None and model.esm_classifier is not None \
                 and cfg.train.esm_id_loss_weight > 0:
             acc_out[esm] = acc / max(n, 1)
+    if parts_out is not None:
+        parts_out.update({k: float(np.mean(v)) for k, v in parts.items()})
     model.train()
     return (float(np.mean(list(per.values()))) if per else float("nan")), per
 
@@ -328,6 +455,8 @@ def train_ssm(
     esm_ids: Optional[Sequence[int]] = None,
     strata: Optional[Sequence[Hashable]] = None,
     esm_names: Optional[Dict[int, str]] = None,
+    sim_weights: Optional[Sequence[float]] = None,
+    known_history: Optional[Sequence[bool]] = None,
     verbose: bool = True,
 ) -> dict:
     """Train MISCH-MASCH-SSM on a list of ``(1 + n_tas + n_pr, T)`` arrays.
@@ -340,6 +469,13 @@ def train_ssm(
     strata    : one label per simulation (normally the ESM) for a stratified
                 split.
     esm_names : {esm_id: name}, stored in the checkpoint and used in logs.
+    sim_weights : optional sampling-weight multiplier per simulation (e.g. >1
+                for overshoot scenarios); training only.
+    known_history : one bool per simulation -- False for runs that do NOT start
+                from equilibrium and whose history is not included (e.g. a
+                branch run starting from a warm state): their slow states are
+                always estimated/truncated and they do not supervise the
+                state estimator. Default: all True.
 
     Returns dict(best_path, path, best_val, best_step, stop_reason, model,
     ema, normalizer, config).
@@ -352,9 +488,11 @@ def train_ssm(
     log(f"[device] {device}" + (" -- REQUESTED CUDA BUT RUNNING ON CPU"
                                 if t.device.startswith("cuda") and device.type != "cuda"
                                 else ""))
-    if cfg.model.esm_mode in ("onehot", "both"):
+    needs_ids = (cfg.model.esm_mode in ("onehot", "both")
+                 or (cfg.model.esm_latent == "gaussian" and cfg.model.esm_prior == "hierarchical"))
+    if needs_ids:
         if esm_ids is None:
-            raise ValueError(f"esm_mode={cfg.model.esm_mode!r} needs esm_ids")
+            raise ValueError("esm_mode onehot/both and the hierarchical ESM prior need esm_ids")
         if max(esm_ids) >= cfg.model.n_esm:
             raise ValueError(f"esm id {max(esm_ids)} >= model.n_esm={cfg.model.n_esm}")
     names = {int(k): v for k, v in (esm_names or {}).items()}
@@ -366,10 +504,11 @@ def train_ssm(
                                             cfg.data.seed, strata)
     log(f"[split] {len(tr_idx)} train sims / {len(va_idx)} val sims")
 
-    ds_tr = SegmentDataset(sims, normalizer, cfg, tr_idx, esm_ids, train=True)
+    ds_tr = SegmentDataset(sims, normalizer, cfg, tr_idx, esm_ids, train=True,
+                           known_history=known_history)
     ds_va = (SegmentDataset(sims, normalizer, cfg, va_idx, esm_ids, train=False,
-                            segments_per_sim=16) if va_idx else None)
-    dl_tr = make_train_loader(ds_tr, cfg, device)
+                            segments_per_sim=16, known_history=known_history) if va_idx else None)
+    dl_tr = make_train_loader(ds_tr, cfg, device, sim_weights)
     dl_va = make_val_loaders(ds_va, cfg) if ds_va and ds_va.n_sims else None
 
     phases = [p for p in (1, 2) if p >= t.start_phase and (p == 1 or t.rollout_steps > 0)]
@@ -377,14 +516,15 @@ def train_ssm(
     if 2 in phases:
         Lr = cfg.rollout_segment_years
         ds_tr_ro = SegmentDataset(sims, normalizer, cfg, tr_idx, esm_ids, train=True,
-                                  fixed_years=Lr)
+                                  fixed_years=Lr, known_history=known_history)
         if ds_tr_ro.n_sims == 0:
             raise ValueError(f"no training simulation has the {Lr} years a rollout "
                              f"segment needs; lower train.rollout_max_warm_years")
-        dl_tr_ro = make_train_loader(ds_tr_ro, cfg, device)
+        dl_tr_ro = make_train_loader(ds_tr_ro, cfg, device, sim_weights)
         if va_idx:
             ds_va_ro = SegmentDataset(sims, normalizer, cfg, va_idx, esm_ids,
-                                      train=False, fixed_years=Lr, segments_per_sim=16)
+                                      train=False, fixed_years=Lr, segments_per_sim=16,
+                                      known_history=known_history)
             if ds_va_ro.n_sims:
                 dl_va_ro = make_val_loaders(ds_va_ro, cfg, salt=1)
         log(f"[data] rollout segments: {Lr} years, from {ds_tr_ro.n_sims} train sims")
@@ -416,8 +556,9 @@ def train_ssm(
 
     def do_val(phase, s1, P):
         """Validate, update best.pt, return a stop reason or None."""
-        accs = {}
-        vtf, per_tf = validate(model, diffusion, dl_va, cfg, device, "tf", acc_out=accs)
+        accs, parts = {}, {}
+        vtf, per_tf = validate(model, diffusion, dl_va, cfg, device, "tf", acc_out=accs,
+                               parts_out=parts)
         vro = (validate(model, diffusion, dl_va_ro, cfg, device, "ro")[0]
                if phase == 2 and dl_va_ro else None)
         metric = vro if vro is not None else vtf
@@ -438,6 +579,8 @@ def train_ssm(
         if len(per_tf) > 1:
             msg += "\n        per ESM (tf): " + ", ".join(
                 f"{nm(k)} {v:.4f}" for k, v in per_tf.items())
+        if len(parts) > 1 or "esm_kl" in parts:
+            msg += "\n        tf parts: " + ", ".join(f"{k} {v:.4f}" for k, v in parts.items())
         if accs:
             msg += "\n        ESM-id accuracy from context: " + ", ".join(
                 f"{nm(k)} {v:.0%}" for k, v in accs.items())
@@ -467,6 +610,7 @@ def train_ssm(
         it_tf = _cycle(dl_tr)
         it_ro = _cycle(dl_tr_ro) if phase == 2 else None
         run_tf, run_ro, run_ce, gnorms, n_skip, t0 = [], [], [], [], 0, time.time()
+        run_fo, run_kl, run_st = [], [], []
         log(f"\n=== phase {phase}: "
             + ("teacher forcing" if phase == 1 else "rollout fine-tuning")
             + f", {n_steps} steps " + "=" * 20)
@@ -493,9 +637,15 @@ def train_ssm(
                 opt.step()
                 ema.update(model)
                 gnorms.append(gn.item())
-            (run_ro if use_ro else run_tf).append(out["diff"].item())
+            (run_ro if use_ro else run_tf).append(out["metric"].item())
             if out["esm_ce"] is not None:
                 run_ce.append(out["esm_ce"].item())
+            if out["forced"] is not None:
+                run_fo.append(out["forced"].item())
+            if out["esm_kl"] is not None:
+                run_kl.append(out["esm_kl"].item())
+            if out["state"] is not None:
+                run_st.append(out["state"].item())
             total_step += 1
             s1 = step + 1
 
@@ -503,12 +653,16 @@ def train_ssm(
                 dt = time.time() - t0
                 log(f"[p{phase}] step {s1:>7d}  tf {np.mean(run_tf or [np.nan]):.4f}"
                     + (f"  ro {np.mean(run_ro or [np.nan]):.4f}" if phase == 2 else "")
+                    + (f"  forced {np.mean(run_fo):.4f}" if run_fo else "")
                     + (f"  esm-ce {np.mean(run_ce):.3f}" if run_ce else "")
+                    + (f"  esm-kl {np.mean(run_kl):.2f}" if run_kl else "")
+                    + (f"  state {np.mean(run_st):.4f}" if run_st else "")
                     + f"  lr {_lr(s1, n_steps, warm, base_lr):.2e}  |g| mean "
                     f"{np.mean(gnorms or [0]):.2f} max {np.max(gnorms or [0]):.2f}  "
                     f"{t.log_every / dt:.1f} it/s" + (f"  [{n_skip} skipped]" if n_skip else ""),
                     flush=True)
                 run_tf, run_ro, run_ce, gnorms, t0 = [], [], [], [], time.time()
+                run_fo, run_kl, run_st = [], [], []
 
             if dl_va is not None and s1 % t.val_every == 0:
                 stop_reason = do_val(phase, s1, P)

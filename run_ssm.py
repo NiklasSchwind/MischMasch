@@ -40,6 +40,7 @@ Run ``infer_ssm.py --run-name <run-name>`` afterwards for the notebook data.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import time
@@ -75,6 +76,42 @@ TRAIN_SCENARIOS = [
     "1pctco2",
 ]
 TEST_SCENARIOS = ["ssp126"]          # held out of training (ssp245 trains instead)
+
+#: sampling-weight multipliers for training scenarios (fnmatch patterns): the
+#: overshoot / zero-emission / branch runs carry the path-dependence signal.
+SCENARIO_WEIGHTS = "flat10-cdr*=2,flat10-zec*=2,ssp534-over=2,esm-1pct-brch*=2"
+
+
+def _bool(x: str) -> bool:
+    if x.lower() in ("1", "true", "yes", "on"):
+        return True
+    if x.lower() in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true/false, got {x!r}")
+
+
+def _tuple(x: str):
+    return tuple(t.strip() for t in x.split(",") if t.strip())
+
+
+def parse_weights(spec: str):
+    out = []
+    for part in (spec or "").split(","):
+        if part.strip():
+            pat, w = part.split("=")
+            out.append((pat.strip(), float(w)))
+    return out
+
+
+def scenario_weights(groups, spec: str):
+    """Per-simulation weight from 'pattern=w,...' matched on the scenario part
+    of '<model>/<scenario>' group labels (first matching pattern wins)."""
+    rules = parse_weights(spec)
+    w = []
+    for g in groups:
+        sc = g.split("/", 1)[-1]
+        w.append(next((v for pat, v in rules if fnmatch.fnmatch(sc, pat)), 1.0))
+    return w
 
 
 # --------------------------------------------------------------------------
@@ -196,7 +233,20 @@ OVERRIDES = [
     ("esm-ctx-years", "data", "esm_ctx_years", int),
     ("p-esm-ctx-other", "data", "p_esm_ctx_other", float),
     ("esm-id-loss-weight", "train", "esm_id_loss_weight", float),
+    ("esm-kl-weight", "train", "esm_kl_weight", float),
+    ("esm-np-kl-weight", "train", "esm_np_kl_weight", float),
+    ("forced-loss-weight", "train", "forced_loss_weight", float),
+    ("state-loss-weight", "train", "state_loss_weight", float),
+    ("bptt-years", "train", "bptt_years", int),
     ("val-fraction", "data", "val_fraction", float),
+    ("forcing-features", "data", "forcing_features", _tuple),
+    ("features-from-record-start", "data", "features_from_record_start", _bool),
+    ("p-short-prefix", "data", "p_short_prefix", float),
+    ("min-prefix-years", "data", "min_prefix_years", int),
+    ("prefix-noise", "data", "prefix_noise", float),
+    ("p-truncate-history", "data", "p_truncate_history", float),
+    ("history-ramp-years", "data", "history_ramp_years", int),
+    ("esm-chunk-local-features", "data", "esm_chunk_local_features", _bool),
     ("seed", "data", "seed", int),
     ("rnn-type", "model", "rnn_type", str),
     ("esm-mode", "model", "esm_mode", str),
@@ -206,6 +256,13 @@ OVERRIDES = [
     ("n-heads", "model", "n_heads", int),
     ("dropout", "model", "dropout", float),
     ("latent-mode", "model", "dit_latent_mode", str),
+    ("d-year", "model", "d_year", int),
+    ("d-esm", "model", "d_esm", int),
+    ("esm-latent", "model", "esm_latent", str),
+    ("esm-prior", "model", "esm_prior", str),
+    ("forced-head", "model", "forced_head", _bool),
+    ("residual-diffusion", "model", "residual_diffusion", _bool),
+    ("state-estimator", "model", "state_estimator", _bool),
     ("sample-steps", "diffusion", "sample_steps", int),
     ("device", "train", "device", str),
     ("batch-size", "train", "batch_size", int),
@@ -274,6 +331,17 @@ def main() -> None:
                    help=f"comma-separated (default: {','.join(TRAIN_SCENARIOS)})")
     p.add_argument("--test-scenarios", default=None,
                    help=f"comma-separated (default: {','.join(TEST_SCENARIOS)})")
+    p.add_argument("--scenario-weights", default=SCENARIO_WEIGHTS,
+                   help="training sampling-weight multipliers, 'pattern=w,...' "
+                        f"(default: {SCENARIO_WEIGHTS}; '' = uniform)")
+    p.add_argument("--warm-start-scenarios", default="",
+                   help="'pattern,...' of training scenarios that do NOT start from "
+                        "equilibrium and do not include their history (e.g. branch "
+                        "runs starting from a warm state). Their slow states are "
+                        "always estimated, and they do not supervise the estimator.")
+    p.add_argument("--slow-state", default="history", choices=["history", "estimate", "naive"],
+                   help="slow states for the test emulations: from the run's own GMT "
+                        "history, or estimated from the context only")
     p.add_argument("--model-root", default=MODEL_ROOT)
     p.add_argument("--out-root", default="/hdrive/all_users/schwind/MischMasch")
     p.add_argument("--run-name", default="ssm")
@@ -336,8 +404,19 @@ def main() -> None:
             args.max_members_per_scenario)
         verify_layout(sims, cfg)
         print("\n=== training " + "=" * 49)
+        sw = scenario_weights(groups, args.scenario_weights)
+        if any(w != 1.0 for w in sw):
+            up = sorted({g.split("/", 1)[-1] for g, w in zip(groups, sw) if w != 1.0})
+            print(f"[data] up-weighted scenarios: {up}")
+        warm = [p_.strip() for p_ in args.warm_start_scenarios.split(",") if p_.strip()]
+        known = [not any(fnmatch.fnmatch(g.split("/", 1)[-1], p_) for p_ in warm)
+                 for g in groups]
+        if not all(known):
+            print(f"[data] warm-start runs (history unknown): "
+                  f"{sorted({g for g, k in zip(groups, known) if not k})}")
         out = train_ssm(sims, cfg, groups=groups, esm_ids=esm_ids, strata=strata,
-                        esm_names={i: m for m, i in esm_index.items()})
+                        esm_names={i: m for m, i in esm_index.items()}, sim_weights=sw,
+                        known_history=known)
         del sims
         if out["best_val"] is not None:
             print(f"[train] best val {out['best_val']:.4f} at step {out['best_step']}")
@@ -381,7 +460,8 @@ def main() -> None:
                       f"x {args.members_per_gmt}", flush=True)
                 ens = sampler.emulate_sim(sim, start_year=start_year,
                                           n_members=args.members_per_gmt,
-                                          esm_id=esm_id, seed=seed, progress=False)
+                                          esm_id=esm_id, seed=seed, progress=False,
+                                          slow_state=args.slow_state)
                 for m in range(ens.shape[0]):
                     arr = np.array(sim, dtype=np.float32, copy=True)
                     arr[1:, 12 * start_year :] = ens[m]

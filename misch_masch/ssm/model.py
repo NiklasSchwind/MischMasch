@@ -135,19 +135,99 @@ class ContextESMEncoder(nn.Module):
     def __init__(self, cfg: SSMConfig):
         super().__init__()
         C, Fn, d = cfg.data.n_channels, cfg.data.n_forcing, cfg.model.d_esm
-        self.phi = nn.Sequential(nn.Linear(12 * C + Fn, 2 * d), nn.SiLU(),
-                                 nn.Linear(2 * d, d))
-        self.stats = nn.Linear(2 * C, d)
-        self.rho = nn.Sequential(nn.SiLU(), nn.Linear(2 * d, d), nn.SiLU(),
-                                 nn.Linear(d, d), nn.LayerNorm(d))
+        self.gaussian = cfg.model.esm_latent == "gaussian"
+        if self.gaussian:
+            # mean and log-variance, no LayerNorm; the encoder stays wide even
+            # for a tiny z
+            h = max(2 * d, 128)
+            self.phi = nn.Sequential(nn.Linear(12 * C + Fn, h), nn.SiLU(), nn.Linear(h, h))
+            self.stats = nn.Linear(2 * C, h)
+            self.rho = nn.Sequential(nn.SiLU(), nn.Linear(2 * h, h), nn.SiLU(),
+                                     nn.Linear(h, 2 * d))
+        else:                                 # v1 layout (checkpoints stay loadable)
+            self.phi = nn.Sequential(nn.Linear(12 * C + Fn, 2 * d), nn.SiLU(),
+                                     nn.Linear(2 * d, d))
+            self.stats = nn.Linear(2 * C, d)
+            self.rho = nn.Sequential(nn.SiLU(), nn.Linear(2 * d, d), nn.SiLU(),
+                                     nn.Linear(d, d), nn.LayerNorm(d))
 
-    def forward(self, y_ctx: torch.Tensor, f_ctx: torch.Tensor) -> torch.Tensor:
-        """y_ctx: (B, Lc, C, 12); f_ctx: (B, Lc, F) -> (B, d_esm)."""
+    def forward(self, y_ctx: torch.Tensor, f_ctx: torch.Tensor):
+        """y_ctx: (B, Lc, C, 12); f_ctx: (B, Lc, F) -> (B, d_esm), or for a
+        gaussian latent the tuple (mean, log-variance), each (B, d_esm)."""
         B, Lc, C, M = y_ctx.shape
         per_year = self.phi(torch.cat([y_ctx.reshape(B, Lc, C * M), f_ctx], dim=-1))
         flat = y_ctx.transpose(1, 2).reshape(B, C, Lc * M).float()
         st = torch.cat([flat.mean(-1), flat.std(-1, unbiased=False)], dim=-1)
-        return self.rho(torch.cat([per_year.mean(1), self.stats(st.to(per_year.dtype))], -1))
+        out = self.rho(torch.cat([per_year.mean(1), self.stats(st.to(per_year.dtype))], -1))
+        if not self.gaussian:
+            return out
+        mu, logvar = out.float().chunk(2, dim=-1)
+        return mu, logvar.clamp(-10.0, 4.0)
+
+
+def gaussian_kl(mu_q, logvar_q, mu_p, logvar_p) -> torch.Tensor:
+    """KL(N(mu_q, e^logvar_q) || N(mu_p, e^logvar_p)), summed over the last
+    dim -> (B,)."""
+    return 0.5 * (logvar_p - logvar_q
+                  + (logvar_q.exp() + (mu_q - mu_p) ** 2) / logvar_p.exp() - 1.0).sum(-1)
+
+
+class StateEstimator(nn.Module):
+    """Slow states (GMT moving averages, peak) just BEFORE the context, from
+    the context years: regional fields + GMT (+ ESM embedding). The fields'
+    disequilibrium fingerprint (lagging Southern Ocean, land-ocean contrast,
+    ...) is what makes this possible. Predicts offsets from the context-mean
+    GMT, in normalised GMT units -> (B, n_state)."""
+
+    def __init__(self, cfg: SSMConfig, n_out: int):
+        super().__init__()
+        C, ctx, m = cfg.data.n_channels, cfg.data.ctx_years, cfg.model
+        d = 64
+        self.year = nn.Sequential(nn.Linear(12 * C + 1, 2 * d), nn.SiLU(), nn.Linear(2 * d, d))
+        d_e = m.d_esm if m.esm_mode != "none" else 0
+        # dropout: the estimator can otherwise memorise the (few) training
+        # scenarios' states instead of learning the fingerprint
+        self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(ctx * d + d_e, 4 * d), nn.SiLU(),
+                                  nn.Dropout(0.1), nn.Linear(4 * d, 2 * d), nn.SiLU(),
+                                  nn.Linear(2 * d, n_out))
+        self.ctx = ctx
+
+    def forward(self, y_ctx: torch.Tensor, g_ctx: torch.Tensor,
+                e: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """y_ctx (B, ctx, C, 12), g_ctx (B, ctx) normalised GMT."""
+        B = y_ctx.shape[0]
+        g = g_ctx.float()
+        gbar = g.mean(1, keepdim=True)
+        x = torch.cat([y_ctx.reshape(B, self.ctx, -1).float(), (g - gbar)[..., None]], -1)
+        h = self.year(x).reshape(B, -1)
+        if e is not None:
+            h = torch.cat([h, e.detach().to(h.dtype)], -1)
+        return self.head(h).float()
+
+
+class ForcedHead(nn.Module):
+    """Expected monthly field of a year from its latent state, its forcing and
+    the ESM embedding -> (B, ..., C, 12). Zero-initialised output, i.e. it
+    starts at the climatology."""
+
+    def __init__(self, cfg: SSMConfig):
+        super().__init__()
+        m, C = cfg.model, cfg.data.n_channels
+        d_in = m.d_hidden + m.d_forcing + (m.d_esm if m.esm_mode != "none" else 0)
+        h = 2 * m.d_hidden
+        self.C = C
+        self.net = nn.Sequential(nn.Linear(d_in, h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(),
+                                 nn.Linear(h, 12 * C))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, H: torch.Tensor, Fe: torch.Tensor, e: Optional[torch.Tensor]):
+        parts = [H, Fe.to(H.dtype)]
+        if e is not None:
+            parts.append(e.to(H.dtype).unsqueeze(-2).expand(*H.shape[:-1], e.shape[-1])
+                         if H.dim() == 3 else e.to(H.dtype))
+        out = self.net(torch.cat(parts, -1))
+        return out.view(*out.shape[:-1], self.C, 12)
 
 
 class LatentRNN(nn.Module):
@@ -227,14 +307,25 @@ class LatentRNN(nn.Module):
             new["c"] = c
         return new, out
 
+    @staticmethod
+    def detach_state(state: Dict) -> Dict:
+        """Cut the gradient (truncated BPTT) but keep the values: the forward
+        pass continues from the same state and memory."""
+        out = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in state.items()}
+        out["k"] = [x.detach() for x in state["k"]]
+        out["v"] = [x.detach() for x in state["v"]]
+        return out
+
     def run(self, Y: torch.Tensor, Fe: torch.Tensor, e: Optional[torch.Tensor],
-            state: Optional[Dict] = None, y_first: Optional[torch.Tensor] = None):
+            state: Optional[Dict] = None, y_first: Optional[torch.Tensor] = None,
+            detach_every: int = 0):
         """Teacher-forced unroll over ``L`` years.
 
         Y: (B, L, C, 12) years the RNN reads (year t is read when producing
         h_{t+1}); Fe: (B, L, d_forcing). With ``state=None`` the unroll starts
         fresh (year 0 has no previous year); to continue an existing state pass
         it together with ``y_first`` = the year preceding ``Y[:, 0]``.
+        ``detach_every`` > 0 truncates backprop every that many years.
         Returns ``(H (B, L, d_hidden), state)``.
         """
         B, L = Fe.shape[:2]
@@ -242,6 +333,8 @@ class LatentRNN(nn.Module):
             state = self.init_state(B, e, Fe.device)
         outs = []
         for t in range(L):
+            if detach_every and t > 0 and t % detach_every == 0:
+                state = self.detach_state(state)
             y_prev = (Y[:, t - 1] if t > 0 else y_first)
             state, h = self.step(state, y_prev, Fe[:, t], e)
             outs.append(h)
@@ -271,29 +364,87 @@ class MischMaschSSM(nn.Module):
         # auxiliary ESM-identity head on the context-encoder embedding
         self.esm_classifier = (nn.Linear(m.d_esm, m.n_esm)
                                if self.ctx_encoder is not None and m.n_esm > 1 else None)
+        self.gaussian = self.ctx_encoder is not None and m.esm_latent == "gaussian"
+        self.hierarchical = self.gaussian and m.esm_prior == "hierarchical"
+        if self.hierarchical:                 # learned per-ESM centres + within-ESM scale
+            self.esm_centres = nn.Embedding(m.n_esm, m.d_esm)
+            nn.init.normal_(self.esm_centres.weight, std=0.1)
+            self.esm_log_scale = nn.Parameter(torch.tensor(-1.0))
         self.rnn = LatentRNN(cfg)
         self.dit = LatentDiT(cfg)
+        self.forced = ForcedHead(cfg) if m.forced_head else None
+        from .data import n_state
+        ns = n_state(dc.forcing_features)
+        self.state_est = (StateEstimator(cfg, ns)
+                          if m.state_estimator and ns > 0 and dc.features_from_record_start
+                          else None)
+        self.residual = bool(m.forced_head and m.residual_diffusion)
 
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def context_embedding(self, y_ctx, f_ctx) -> Optional[torch.Tensor]:
-        """CNP part only. ``y_ctx`` may also be (B, n_chunks, Le, C, 12), e.g.
-        a whole piControl run cut into chunks: the encoder is a mean over
-        years plus per-channel mean/std, so the chunks are simply pooled as
-        more years -- the estimate gets less noisy, the scale stays the same."""
+    def context_posterior(self, y_ctx, f_ctx):
+        """Raw context-encoder output: (B, d) for a point latent, (mean,
+        log-variance) for a gaussian one. ``y_ctx`` may also be (B, n_chunks,
+        Le, C, 12), e.g. a whole piControl run cut into chunks: the encoder is
+        a mean over years plus per-channel mean/std, so the chunks are simply
+        pooled as more years -- the estimate gets less noisy."""
         if self.ctx_encoder is None:
             return None
         if y_ctx.dim() == 5:
             y_ctx, f_ctx = y_ctx.flatten(1, 2), f_ctx.flatten(1, 2)
         return self.ctx_encoder(y_ctx, f_ctx)
 
-    def esm_embedding(self, y_ctx, f_ctx, esm_id=None, return_ctx: bool = False):
-        """ESM embedding ``e``; with ``return_ctx`` also the context-encoder
-        part on its own (what the ESM-identity loss is applied to)."""
+    def context_embedding(self, y_ctx, f_ctx) -> Optional[torch.Tensor]:
+        """Deterministic context embedding (the posterior MEAN for a gaussian
+        latent)."""
+        out = self.context_posterior(y_ctx, f_ctx)
+        return out[0] if isinstance(out, tuple) else out
+
+    def prior_params(self, esm_id=None, B: int = 1, device=None):
+        """(mean, log-variance) of the ESM-latent prior, (B, d)."""
+        d = self.cfg.model.d_esm
+        device = device or next(self.parameters()).device
+        if self.hierarchical and esm_id is not None:
+            mu = self.esm_centres(esm_id).float()
+            lv = (2 * self.esm_log_scale).float().expand_as(mu)
+            return mu, lv
+        z = torch.zeros(B, d, device=device)
+        return z, z
+
+    def sample_prior(self, n: int, generator=None, device=None) -> torch.Tensor:
+        """Draw ``n`` NEW ESM latents from the prior (hierarchical: a new
+        centre m ~ N(0, I), then z ~ N(m, s^2))."""
+        device = device or next(self.parameters()).device
+        d = self.cfg.model.d_esm
+        z = torch.randn(n, d, device=device, generator=generator)
+        if self.hierarchical:
+            z = z + self.esm_log_scale.exp() * torch.randn(n, d, device=device,
+                                                             generator=generator)
+        return z
+
+    def esm_embedding(self, y_ctx, f_ctx, esm_id=None, return_ctx: bool = False,
+                      sample: bool = False, z: Optional[torch.Tensor] = None,
+                      generator=None):
+        """ESM embedding ``e``. For a gaussian latent ``sample`` draws z from
+        the posterior (otherwise its mean is used); an explicit ``z`` (e.g.
+        from :meth:`sample_prior`) replaces the context part. With
+        ``return_ctx`` also returns the context part on its own."""
         if self.esm_mode == "none":
             return (None, None) if return_ctx else None
-        e_ctx = self.context_embedding(y_ctx, f_ctx)
+        e_ctx = None
+        if z is not None:
+            e_ctx = z
+        elif self.ctx_encoder is not None:
+            post = self.context_posterior(y_ctx, f_ctx)
+            if isinstance(post, tuple):
+                mu, lv = post
+                e_ctx = mu
+                if sample:
+                    e_ctx = mu + (0.5 * lv).exp() * torch.randn(
+                        mu.shape, device=mu.device, generator=generator)
+            else:
+                e_ctx = post
         e = e_ctx
         if self.esm_table is not None:
             if esm_id is None:
@@ -301,6 +452,17 @@ class MischMaschSSM(nn.Module):
             t = self.esm_table(esm_id)
             e = t if e is None else e + t.to(e.dtype)
         return (e, e_ctx) if return_ctx else e
+
+    def estimate_state(self, y_ctx, g_ctx, e=None) -> Optional[torch.Tensor]:
+        """Absolute slow state just before the context (normalised GMT units),
+        (B, n_state); None without an estimator."""
+        if self.state_est is None:
+            return None
+        return g_ctx.float().mean(1, keepdim=True) + self.state_est(y_ctx, g_ctx, e)
+
+    def forced_mean(self, H, Fe, e):
+        """Forced-mean field (..., C, 12) or None without a forced head."""
+        return None if self.forced is None else self.forced(H, Fe, e)
 
     def embed_forcing(self, f: torch.Tensor) -> torch.Tensor:
         return self.forcing_enc(f)
@@ -335,23 +497,46 @@ def prefix_mask(B: int, cfg: SSMConfig, device) -> torch.Tensor:
 
 def infill_loss(model: MischMaschSSM, diffusion, x0: torch.Tensor, H_win: torch.Tensor,
                 e: Optional[torch.Tensor], generator: Optional[torch.Generator] = None,
-                reduce: bool = True) -> torch.Tensor:
+                reduce: bool = True, augment: bool = False) -> torch.Tensor:
     """Masked v-prediction loss on the last year of each window.
 
-    x0: (B, C, W) normalised window (prefix = real context years); H_win:
-    (B, Yw, d_hidden) latents of the window's years.
+    x0: (B, C, W) window (prefix = context years; residuals if the model uses
+    residual diffusion); H_win: (B, Yw, d_hidden) latents of the window's years.
+    ``augment`` (training only) applies the DiT prefix augmentation: with
+    probability data.p_short_prefix only the last L < ctx_years prefix years
+    are given (earlier years are neither context nor scored), and the prefix
+    gets U(0, data.prefix_noise) Gaussian noise.
     """
     B = x0.shape[0]
     dev = x0.device
+    d = model.cfg.data
+    W, ctx_m = x0.shape[-1], 12 * d.ctx_years
     keep = prefix_mask(B, model.cfg, dev)
+    if augment and d.p_short_prefix > 0:
+        short = torch.rand(B, device=dev, generator=generator) < d.p_short_prefix
+        L = torch.randint(d.min_prefix_years, d.ctx_years, (B,), device=dev,
+                          generator=generator) if d.min_prefix_years < d.ctx_years \
+            else torch.full((B,), d.ctx_years, device=dev)
+        first = torch.where(short, 12 * (d.ctx_years - L), torch.zeros_like(L))
+        keep = keep * (torch.arange(W, device=dev)[None] >= first[:, None]).float()
     ctx = x0 * keep.unsqueeze(1)
+    if augment and d.prefix_noise > 0:
+        sig = torch.rand(B, device=dev, generator=generator) * d.prefix_noise
+        ctx = ctx + torch.randn(x0.shape, device=dev, generator=generator,
+                                dtype=x0.dtype) * sig.view(B, 1, 1) * keep.unsqueeze(1)
     t = torch.randint(0, diffusion.n_steps, (B,), device=dev, generator=generator)
     noise = torch.randn(x0.shape, device=dev, generator=generator, dtype=x0.dtype)
     x_t = diffusion.q_sample(x0, t, noise)
-    x_t = torch.where(keep.unsqueeze(1).bool(), x0, x_t)
+    # years dropped from a shortened prefix carry no information at all
+    free = torch.zeros(B, 1, W, dtype=torch.bool, device=dev)
+    free[:, :, :ctx_m] = True
+    free = free & ~keep.unsqueeze(1).bool()
+    x_t = torch.where(free, noise, x_t)
+    x_t = torch.where(keep.unsqueeze(1).bool(), ctx, x_t)
     v_pred = model.dit(x_t, t, ctx, keep, H_win, e)
     v_true = diffusion.v_target(x0, noise, t)
-    w = (1.0 - keep).unsqueeze(1)
+    w = torch.zeros(B, 1, W, device=dev)
+    w[:, :, ctx_m:] = 1.0                       # only the target year is scored
     se = (v_pred.float() - v_true.float()) ** 2 * w
     per = se.sum(dim=(1, 2)) / w.expand_as(se).sum(dim=(1, 2)).clamp(min=1.0)
     return per.mean() if reduce else per

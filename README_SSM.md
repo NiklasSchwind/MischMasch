@@ -88,6 +88,64 @@ ens = s.sample(context_19yr_array, gmt_future_annual, n_members=10, esm_id=0,
 
 `context` uses the training layout `(1 + n_tas + n_pr, 12·n)` with GMT in row 0, and column 0 is January. Only its last `ctx_years` years are used. `gmt_future` is **annual**.
 
+## v2: regional trends and path dependence
+
+The first 5-ESM run produced worse regional trends and weaker overshoot path dependence than the transformer model. v2 adds the following; all are config options, and the defaults are the v2 values. v1 checkpoints still load with their v1 behaviour.
+
+| what | setting (default) | why |
+|---|---|---|
+| path features | `data.forcing_features` = gmt, dgmt, ema10/30/100/300, gap30/100/300, trend50, peak, below_peak | GMT moving averages are the slow-layer temperatures of a box model driven by GMT, and `gap = gmt - ema` measures disequilibrium. Together they encode ocean heat-uptake history, which is what overshoot path dependence is |
+| features over the whole record | `data.features_from_record_start` (True) | The slow states start at the first year of the run. At inference, pass the run from its start (piControl or 1850); `emulate_sim` does this |
+| forced-mean head | `model.forced_head` (True), `train.forced_loss_weight` (1.0) | A deterministic head predicts each year's expected field from the latent state, forcing and ESM. Its MSE loss makes regional forced trends a direct training target |
+| residual diffusion | `model.residual_diffusion` (True) | The DiT only generates variability around the forced mean |
+| short / noisy DiT prefix | `data.p_short_prefix` (0.3), `min_prefix_years` (1), `prefix_noise` (0.1) | Stops the DiT predicting the level by persistence from 19 clean years (damped trends) |
+| long unrolls | `data.max_target_years` (250), `p_sim_start` (0.5), `n_dit_targets` (8) | Training sees the 230-year horizons that inference runs |
+| truncated backprop | `train.bptt_years` (50) | Full-length forward pass, short and stable gradients |
+| overshoot up-weighting | `run_ssm.py --scenario-weights` (`flat10-cdr*=2,flat10-zec*=2,ssp534-over=2,esm-1pct-brch*=2`) | Samples the runs that carry path dependence more often |
+| rollout warm-up | `train.rollout_max_warm_years` (100) | Rollouts start at older RNN states |
+
+Validation now selects on `diffusion + forced_loss_weight * forced`, so the loss values are not comparable with v1. The log shows both parts (`tf parts: diff …, forced …`).
+
+The longer unrolls cost time: expect roughly 2-4 times v1's time per step.
+
+### Diagnostics
+
+`run_ssm_training.sh` now runs **ACCESS-ESM1-5 only** (`--esm-mode none`) and then:
+* `infer_ssm.py --rnn-teacher-forcing` also emulates with the RNN reading the **real** years (`emu_tf`). If trends are right there but wrong in the free run, the recurrent state drifts. If they're wrong in both, the conditioning is the problem.
+* a second `infer_ssm.py` on `best_phase1.pt` (in `inference_phase1/`) shows whether the rollout phase makes the model conservative.
+
+The notebook has a **regional trends** panel. It compares emulator and ESM trends per region, and the slope tells you whether trends are damped (slope < 1). It includes the teacher-forced RNN variant and the forced-mean head's own trend.
+
+It also has a **path dependence** panel (regional values vs GMT; the overshoot loops) and a **run comparison** panel. Put the ACCESS-only run, its phase-1 checkpoint and the old transformer's `ssp126_emulated.npy` in `COMPARE` to get trend RMSE and slope side by side.
+
+### Starting anywhere without the run's history
+
+The slow-state path features (GMT moving averages, peak, 50-year trend) need the GMT record since the start of the run. Two mechanisms keep the model usable when that history is missing:
+
+* **History truncation + availability input** (`data.p_truncate_history` = 0.5, `data.history_ramp_years` = 300). Half the training segments pretend their history is unknown: the slow states are re-initialised at the segment start and the `avail` feature ramps from 0 to 1 over 300 years (it is 1 with known history). The model learns how far to trust the slow states, and `avail` never extrapolates beyond 1. The ESM encoder's chunks always use chunk-local features (`data.esm_chunk_local_features`).
+* **Supervised slow-state estimator** (`model.state_estimator`, `train.state_loss_weight`). A small network predicts the slow states just before the context from the 19 context years: the regional fields (their disequilibrium fingerprint) plus GMT and the ESM embedding. In training, random starts make the target known (the truth from the full record), so it is plain supervised regression. Truncated segments are initialised with this estimate (detached) instead of naively.
+  * Validation logs `state` (estimator MSE) next to `state_naive` (the "equilibrium at the first year" guess, in normalised GMT units). The estimator is only useful while `state` stays clearly below `state_naive` on validation. If validation `state` is far above the training value, it is memorising scenarios.
+
+Runs that do **not** start from equilibrium and lack their history can be flagged with `run_ssm.py --warm-start-scenarios 'pattern,...'` (e.g. branch runs that start from a warm 1pctCO2 state without the pre-branch years). For them the slow states are always estimated, and they don't supervise the estimator. Default: none.
+
+At inference, `sample(..., slow_state=...)` / `emulate_sim(..., slow_state=...)` has three modes:
+* `"history"` (default): slow states from the GMT record you pass. `emulate_sim` passes the whole run.
+* `"estimate"`: history unknown; only the context years and the future GMT are used.
+* `"naive"`: history unknown, no estimate.
+
+`run_ssm.py --slow-state` sets the mode for the test emulations. `infer_ssm.py` runs the start-year test in both history and estimate modes (`--start-test-modes`) and stores the estimator's slow state against the truth at every start. The notebook plots both modes (dashed = history unknown) and prints that table.
+
+### Distributional ESM embedding (multi-model)
+
+`model.esm_latent = "gaussian"` turns the context encoder into a latent neural process / β-VAE. It outputs a mean and a variance, z is sampled in training, and a KL term (`train.esm_kl_weight`) pulls z towards the prior. Use a small `model.d_esm` (4-16).
+* `model.esm_prior = "standard"` means z ~ N(0, I). `"hierarchical"` uses learned per-ESM centres m_e ~ N(0, I) and a learned within-ESM scale; sampling a new ESM draws a new centre first. The hierarchical prior needs ESM ids.
+* `train.esm_np_kl_weight` is the neural-process term, KL(q(z | 2 chunks) ‖ q(z | 1 chunk)). With it, posteriors tighten as more context is given.
+* Set `train.esm_id_loss_weight 0` for this mode: the identity loss pulls the ESMs into separate clusters.
+
+At inference: `sample(..., esm_sample="mean" | "posterior" | "prior")`, or pass an explicit `esm_z=`. `infer_ssm.py --prior-samples K` emulates K new ESMs per test run, and the notebook plots them against the training ESMs.
+
+`run_ssm_multimodel.sh` is a ready 5-ESM job with this setup. Add `--holdout-models <ESM>` there to test an unseen ESM.
+
 ## Knobs worth trying first
 
 * `data.max_target_years` sets the longest teacher-forced horizon. Longer means better long memory, at O(L²) attention memory in the RNN.

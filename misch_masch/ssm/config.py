@@ -23,12 +23,34 @@ this" into the ESM embedding.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Tuple
 
 from ..config import DiffusionConfig, PR_TRANSFORMS
 
-FORCING_FEATURES = ("gmt", "dgmt")
+#: per-year forcing features. All are functions of the annual GMT record.
+#:   gmt          normalised GMT
+#:   dgmt         10 x year-on-year change
+#:   ema<N>       exponential moving average of GMT with time scale N years
+#:                (= slow-layer temperature of a box/energy-balance model driven
+#:                by GMT; together they encode ocean heat-uptake history)
+#:   gap<N>       gmt - ema<N>: disequilibrium / pattern-effect proxy
+#:   trend50      gmt(k) - gmt(k-49)
+#:   peak         highest GMT so far;  below_peak = gmt - peak (<= 0)
+#:   avail        how reliable the slow states (ema/gap/peak/trend) are: 1 when
+#:                they are computed from the true start of the run, otherwise
+#:                a ramp min(years since the record began, H) / H with
+#:                H = data.history_ramp_years (it never exceeds 1, so it carries
+#:                no absolute time beyond H years)
+FORCING_FEATURES = ("gmt", "dgmt", "ema10", "ema30", "ema100", "ema300",
+                    "gap30", "gap100", "gap300", "trend50", "peak", "below_peak",
+                    "avail")
+PATH_FEATURES = FORCING_FEATURES
+RNN_TYPES = ("gru", "lstm")
+ESM_MODES = ("context", "onehot", "both", "none")
+ESM_LATENTS = ("point", "gaussian")
+ESM_PRIORS = ("standard", "hierarchical")
 RNN_TYPES = ("gru", "lstm")
 ESM_MODES = ("context", "onehot", "both", "none")
 LATENT_MODES = ("all", "target")
@@ -66,32 +88,64 @@ class SSMDataConfig:
     p_esm_ctx_other: float = 0.75
 
     # ---- forcing ----
-    #: per-year forcing features fed to the RNN, the attention queries and the
-    #: memory keys. "gmt" = normalised annual GMT; "dgmt" = 10 x its
-    #: year-on-year change (0 in the first year of a segment, so the feature
-    #: never needs data before the segment starts). Deliberately NO absolute
-    #: time, elapsed years or cumulative sums: anything that depends on where
-    #: the record starts is what made the transformer encoder fail when the
-    #: emulation started in 1900 instead of 1850.
-    forcing_features: Tuple[str, ...] = ("gmt", "dgmt")
+    #: per-year forcing features fed to the RNN, the attention queries, the
+    #: memory keys, the ESM encoder and the forced-mean head (see
+    #: FORCING_FEATURES above). The default adds explicit path information:
+    #: GMT moving averages over 10-300 years (= ocean-like slow states), the
+    #: disequilibrium gmt - ema, the 50-yr trend and the depth below the peak.
+    #: This is what carries overshoot path dependence. ("gmt", "dgmt") = v1.
+    forcing_features: Tuple[str, ...] = PATH_FEATURES
+    #: compute the forcing features over the WHOLE GMT record from the first
+    #: year of the simulation (True), not only over the segment (False, v1).
+    #: The moving averages start at the first value of the record, i.e. they
+    #: assume the run starts near equilibrium (piControl / 1850) -- so give
+    #: the full history at inference too (emulate_sim does). Runs that start
+    #: from a warm state without their history get wrong slow states.
+    features_from_record_start: bool = True
+    #: probability that a training segment pretends its GMT history is
+    #: UNKNOWN: the slow states (ema/gap/peak/trend50) are then re-initialised
+    #: at the segment start -- from the state estimator (model.state_estimator)
+    #: or, without it, from the first GMT value -- and ``avail`` ramps up from
+    #: 0. Teaches the model to emulate from any start point without the run's
+    #: history, and how far to trust the slow states. 0 = always full history.
+    p_truncate_history: float = 0.5
+    #: H of the ``avail`` ramp (years until truncated slow states count as
+    #: reliable)
+    history_ramp_years: int = 300
+    #: the ESM encoder's chunks get features computed on the chunk alone
+    #: (truncated, with the ramp): "which ESM" should not need the history.
+    esm_chunk_local_features: bool = True
 
     # ---- segment sampling (teacher forcing) ----
     #: probability that a training segment starts at the FIRST year of its
     #: simulation (the usual inference setting). Otherwise the start year is
     #: drawn uniformly over the whole simulation.
-    p_sim_start: float = 0.25
+    p_sim_start: float = 0.5
     #: maximum number of years after the context that one training segment
-    #: is unrolled for. Longer = the RNN sees longer horizons (better long-
-    #: memory, closer to 250-year inference) at O(L^2) attention memory.
-    max_target_years: int = 80
+    #: is unrolled for. 250 covers a whole historical+ssp run, so the RNN sees
+    #: the 230-year horizons it has to run at inference (v1: 80). Cost: time
+    #: and O(L^2) attention memory -- lower it if the GPU runs out of memory.
+    max_target_years: int = 250
     #: DiT targets drawn per segment (the RNN is unrolled once, the DiT loss is
     #: evaluated on this many random years of it).
-    n_dit_targets: int = 4
+    n_dit_targets: int = 8
     #: std of Gaussian noise added to the previous-year input of the RNN, drawn
     #: per segment from U(0, rnn_input_noise) in normalised units. Cheap
     #: protection against exposure bias (at inference the RNN reads its own
     #: generated years). The DiT context and target are never noised.
     rnn_input_noise: float = 0.2
+
+    # ---- DiT prefix augmentation (against "persistence" predictions) ----
+    #: probability that the DiT sees a SHORTER clean prefix in training
+    #: (min_prefix_years .. ctx_years - 1 years; the earlier years of the
+    #: window are then neither context nor scored). Forces the forced level to
+    #: come from the latent state instead of being extrapolated from 19 years
+    #: of persistence. Inference always uses the full prefix. v1: 0.
+    p_short_prefix: float = 0.3
+    min_prefix_years: int = 1
+    #: std of Gaussian noise added to the clean DiT prefix in training, drawn
+    #: per window from U(0, prefix_noise). v1: 0.
+    prefix_noise: float = 0.1
     #: segments per simulation per "epoch" (only sets the dataloader length;
     #: segments are random, so this is a bookkeeping number).
     segments_per_sim: int = 64
@@ -109,7 +163,8 @@ class SSMDataConfig:
         if self.ctx_years < 1:
             raise ValueError("data.ctx_years must be >= 1")
         self.forcing_features = tuple(self.forcing_features)
-        bad = [f for f in self.forcing_features if f not in FORCING_FEATURES]
+        bad = [f for f in self.forcing_features
+               if f not in FORCING_FEATURES and not re.fullmatch(r"(ema|gap)\d+", f)]
         if bad or not self.forcing_features:
             raise ValueError(
                 f"data.forcing_features must be a non-empty subset of "
@@ -124,6 +179,16 @@ class SSMDataConfig:
             raise ValueError("data.p_esm_ctx_other must be in [0, 1]")
         if self.rnn_input_noise < 0:
             raise ValueError("data.rnn_input_noise must be >= 0")
+        if not 0.0 <= self.p_short_prefix <= 1.0:
+            raise ValueError("data.p_short_prefix must be in [0, 1]")
+        if not 0.0 <= self.p_truncate_history <= 1.0:
+            raise ValueError("data.p_truncate_history must be in [0, 1]")
+        if self.history_ramp_years < 1:
+            raise ValueError("data.history_ramp_years must be >= 1")
+        if not 1 <= self.min_prefix_years <= self.ctx_years:
+            raise ValueError("data.min_prefix_years must be in [1, ctx_years]")
+        if self.prefix_noise < 0:
+            raise ValueError("data.prefix_noise must be >= 0")
         if not 0.0 <= self.val_fraction < 1.0:
             raise ValueError("data.val_fraction must be in [0, 1)")
 
@@ -181,6 +246,39 @@ class SSMModelConfig:
     esm_mode: str = "context"
     n_esm: int = 1
     d_esm: int = 128
+    #: "point": deterministic embedding (v1).
+    #: "gaussian": the context encoder outputs a mean and a variance, z is
+    #:    sampled in training and pulled towards a prior by a KL term
+    #:    (train.esm_kl_weight) -- a latent neural process / beta-VAE. Lets you
+    #:    sample NEW ESMs from the prior and gives a posterior (with
+    #:    uncertainty) for a new ESM's context. Use a small d_esm (4-16).
+    esm_latent: str = "point"
+    #: prior for esm_latent="gaussian":
+    #: "standard":     z ~ N(0, I)
+    #: "hierarchical": learned per-ESM centres m_e ~ N(0, I) and a learned
+    #:                 within-ESM scale s: z ~ N(m_e, s^2). Separates chunk-to-
+    #:                 chunk noise from between-ESM structure; sampling a NEW
+    #:                 ESM draws m ~ N(0, I) first. Needs esm_ids.
+    esm_prior: str = "standard"
+
+    # ---- forced-mean head (hybrid "pattern + variability" model) ----
+    #: a deterministic head predicts each year's expected monthly field from
+    #: the latent state, the forcing and the ESM embedding, trained with MSE
+    #: on the real year (weight train.forced_loss_weight). Makes regional
+    #: forced trends a direct training target. v1: False.
+    forced_head: bool = True
+    #: the diffusion model then only generates the RESIDUAL (year - forced
+    #: mean) around it: forced trends come from the head, variability from
+    #: the DiT. False = keep the head only as an auxiliary loss. v1: False.
+    residual_diffusion: bool = True
+    #: supervised slow-state estimator: predicts the slow states (GMT moving
+    #: averages, peak) at the start of the context from the context years
+    #: (regional fields + GMT; their disequilibrium fingerprint). Trained on
+    #: every segment against the true values from the full record (weight
+    #: train.state_loss_weight); used to initialise the slow states whenever
+    #: the history is unknown (truncated training segments, warm-start runs,
+    #: inference with slow_state="estimate").
+    state_estimator: bool = True
 
     def normalize(self) -> None:
         if self.d_model % self.n_heads:
@@ -195,6 +293,12 @@ class SSMModelConfig:
             raise ValueError(f"model.dit_latent_mode must be in {LATENT_MODES}")
         if self.n_esm < 1:
             raise ValueError("model.n_esm must be >= 1")
+        if self.esm_latent not in ESM_LATENTS:
+            raise ValueError(f"model.esm_latent must be in {ESM_LATENTS}")
+        if self.esm_prior not in ESM_PRIORS:
+            raise ValueError(f"model.esm_prior must be in {ESM_PRIORS}")
+        if self.residual_diffusion and not self.forced_head:
+            raise ValueError("model.residual_diffusion needs model.forced_head")
 
 
 @dataclass
@@ -237,7 +341,7 @@ class SSMTrainConfig:
     rollout_years: int = 4
     #: extra teacher-forced warm-up years before the rollout, drawn per batch
     #: from [0, rollout_max_warm_years], so rollouts start at many RNN "ages".
-    rollout_max_warm_years: int = 40
+    rollout_max_warm_years: int = 100
     #: DDIM steps used to generate the rollout years (cheap, coarse samples
     #: are enough to teach robustness).
     rollout_sample_steps: int = 10
@@ -256,6 +360,23 @@ class SSMTrainConfig:
     skip_nonfinite_grads: bool = True
     #: sample segments so every ESM is seen equally often
     balance_esms: bool = True
+    #: truncated backprop through time: the RNN state (and its attention
+    #: memory) is detached every bptt_years years. The forward pass still runs
+    #: over the whole segment, so the state the model learns to use is the one
+    #: it has after 200+ years, but gradients stay short and stable. 0 = full
+    #: backprop (v1).
+    bptt_years: int = 50
+    #: weight of the forced-mean MSE (model.forced_head)
+    forced_loss_weight: float = 1.0
+    #: weight of the slow-state estimator MSE (model.state_estimator)
+    state_loss_weight: float = 1.0
+    #: KL weight (beta) of the gaussian ESM latent towards its prior
+    esm_kl_weight: float = 1e-3
+    #: neural-process consistency term for the gaussian ESM latent:
+    #: KL(q(z | 2 chunks) || q(z | 1 chunk)). Teaches the encoder how much a
+    #: given amount of context tells it (posteriors tighten with more years).
+    #: In training z is then drawn from the 2-chunk posterior. 0 disables.
+    esm_np_kl_weight: float = 0.0
     #: weight of the auxiliary ESM-identity loss: a linear classifier must
     #: recover the ESM id from the CONTEXT-ENCODER embedding (cross-entropy).
     #: Pushes that embedding to be about the ESM rather than the state of the
@@ -294,8 +415,14 @@ class SSMConfig:
             raise ValueError("train.rollout_max_warm_years must be >= 0")
         if t.rollout_dit_context not in ROLLOUT_CONTEXT:
             raise ValueError(f"train.rollout_dit_context must be in {ROLLOUT_CONTEXT}")
-        if t.esm_id_loss_weight < 0:
-            raise ValueError("train.esm_id_loss_weight must be >= 0")
+        for name in ("esm_id_loss_weight", "forced_loss_weight", "esm_kl_weight",
+                     "esm_np_kl_weight", "state_loss_weight"):
+            if getattr(t, name) < 0:
+                raise ValueError(f"train.{name} must be >= 0")
+        if t.bptt_years < 0:
+            raise ValueError("train.bptt_years must be >= 0")
+        if self.model.esm_latent == "gaussian" and self.model.esm_mode not in ("context", "both"):
+            raise ValueError("model.esm_latent='gaussian' needs esm_mode context/both")
         if t.val_batches < 1:
             raise ValueError("train.val_batches must be >= 1")
         if t.spike_abort_ratio and t.spike_abort_ratio <= 1.0:
@@ -323,6 +450,17 @@ class SSMConfig:
             f"  esm         : mode={m.esm_mode} n_esm={m.n_esm} d_esm={m.d_esm} "
             f"balance={t.balance_esms}, ctx chunk {d.esm_ctx_years} yr, "
             f"p_other={d.p_esm_ctx_other}, id-loss w={t.esm_id_loss_weight:g}",
+            f"  esm latent  : {m.esm_latent}"
+            + (f" (prior {m.esm_prior}, kl w={t.esm_kl_weight:g}, np-kl w="
+               f"{t.esm_np_kl_weight:g})" if m.esm_latent == "gaussian" else ""),
+            f"  forced head : {m.forced_head} (residual diffusion {m.residual_diffusion}, "
+            f"w={t.forced_loss_weight:g});  DiT prefix: short p={d.p_short_prefix} "
+            f"(>= {d.min_prefix_years} yr), noise U(0,{d.prefix_noise:g})",
+            f"  memory      : features from record start={d.features_from_record_start}, "
+            f"bptt every {t.bptt_years or 'inf'} yr",
+            f"  history     : truncated with p={d.p_truncate_history} (ramp "
+            f"{d.history_ramp_years} yr), state estimator={m.state_estimator} "
+            f"(w={t.state_loss_weight:g}), ESM chunks local={d.esm_chunk_local_features}",
             f"  denoiser    : d_model={m.d_model} depth={m.depth} heads={m.n_heads} "
             f"latents={m.dit_latent_mode}",
             f"  diffusion   : {f.parameterization}-pred, {f.schedule}, "
@@ -348,10 +486,32 @@ class SSMConfig:
         with open(path, "w") as f:
             json.dump(self.to_dict(), f, indent=2)
 
+    #: values for keys that did not exist in v1 checkpoints: a config saved
+    #: before a key existed keeps the behaviour it was trained with.
+    LEGACY = dict(
+        data=dict(forcing_features=("gmt", "dgmt"), features_from_record_start=False,
+                  p_short_prefix=0.0, prefix_noise=0.0, min_prefix_years=1,
+                  p_sim_start=0.25, max_target_years=80, n_dit_targets=4,
+                  esm_ctx_years=19, p_esm_ctx_other=0.0, p_truncate_history=0.0,
+                  esm_chunk_local_features=False),
+        model=dict(esm_latent="point", esm_prior="standard", forced_head=False,
+                   residual_diffusion=False, state_estimator=False),
+        train=dict(bptt_years=0, forced_loss_weight=0.0, esm_kl_weight=0.0,
+                   esm_np_kl_weight=0.0, esm_id_loss_weight=0.0, state_loss_weight=0.0,
+                   rollout_max_warm_years=40),
+    )
+
     @classmethod
     def from_dict(cls, d: dict) -> "SSMConfig":
         def merge(klass, sub):
-            return klass(**{**asdict(klass()), **(d.get(sub) or {})})
+            given = dict(d.get(sub) or {})
+            if d.get(sub) is not None:
+                if sub == "data" and "esm_ctx_years" not in given:
+                    # v1 encoded the state context itself
+                    given["esm_ctx_years"] = given.get("ctx_years", 19)
+                for k, v in cls.LEGACY.get(sub, {}).items():
+                    given.setdefault(k, v)
+            return klass(**{**asdict(klass()), **given})
         return cls(
             data=merge(SSMDataConfig, "data"),
             model=merge(SSMModelConfig, "model"),

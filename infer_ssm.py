@@ -16,7 +16,18 @@ For every ESM (the checkpoint's ESMs plus ``--holdout-models``) it writes
     start, ctx_years, esm_ctx_years, held_out, esm_id (-1 = none), seconds
     robust_starts  (S,)            start years of the robustness test
     robust_annual  (S, Nr, C, Y)   annual means of those emulations (NaN before
-                                   their start year)
+                                   their start year), slow states from the history
+    robust_annual_estimate         the same with the history UNKNOWN (slow states
+                                   estimated from the context only; models
+                                   trained with history truncation)
+    state_labels, state_est, state_true   (S, n_state): state estimator vs truth
+                                   at each robustness start (physical GMT units)
+    forced         (C, T)          member mean of the forced-mean head's fields
+                                   (models with a forced head; NaN before start)
+    emu_tf         (N, C, T)       --rnn-teacher-forcing: emulation in which the
+                                   RNN reads the REAL years (diagnostic)
+    emu_prior      (K, C, T)       --prior-samples K (gaussian ESM latent): one
+                                   member per NEW ESM drawn from the prior
 
 and, once, ``<out-dir>/embeddings_<emb-scenario>.npz`` (context-encoder
 embedding of every esm_ctx_years chunk of a few runs per ESM, with labels)
@@ -73,6 +84,11 @@ def main() -> None:
     p.add_argument("--start-years", default="none,50,100",
                    help="robustness test start years ('none' = earliest)")
     p.add_argument("--robust-members", type=int, default=4)
+    p.add_argument("--slow-state", default="history", choices=["history", "estimate", "naive"],
+                   help="slow states of the main emulation")
+    p.add_argument("--start-test-modes", default="history,estimate",
+                   help="slow-state modes of the start-year test ('estimate' is skipped "
+                        "for models without truncation training)")
     p.add_argument("--max-ref-members", type=int, default=20)
     p.add_argument("--steps", type=int, default=None, help="DDIM steps (default: checkpoint)")
     p.add_argument("--seed", type=int, default=0)
@@ -80,6 +96,12 @@ def main() -> None:
                    help="ESMs for the embedding plot (default: --models + holdouts)")
     p.add_argument("--emb-scenario", default=None, help="default: --scenario")
     p.add_argument("--emb-max-runs", type=int, default=3)
+    p.add_argument("--rnn-teacher-forcing", action="store_true",
+                   help="also emulate with the RNN reading the real ESM years (diagnostic)")
+    p.add_argument("--esm-sample", default="mean", choices=["mean", "posterior"],
+                   help="gaussian ESM latent: posterior mean or one draw per member")
+    p.add_argument("--prior-samples", type=int, default=0,
+                   help="gaussian ESM latent: also emulate this many NEW ESMs from the prior")
     p.add_argument("--device", default="cuda")
     p.add_argument("--no-ema", action="store_true")
     args = p.parse_args()
@@ -106,7 +128,8 @@ def main() -> None:
     first = max(cfg.data.ctx_years,
                 cfg.data.esm_ctx_years if cfg.model.esm_mode != "none" else 0)
     start_default = first if args.start_year is None else args.start_year
-    meta = dict(checkpoint=ckpt, scenario=args.scenario, member=args.member,
+    meta = dict(checkpoint=ckpt, label=os.path.basename(out_dir.rstrip("/")),
+                scenario=args.scenario, member=args.member,
                 n_members=args.n_members, steps=args.steps or cfg.diffusion.sample_steps,
                 seed=args.seed, trained_esms=trained, models=models, files={},
                 identity_head={}, config=cfg.to_dict())
@@ -132,11 +155,33 @@ def main() -> None:
               f"{Y} yr, emulating years {start}..{Y - 1} x {args.n_members}", flush=True)
 
         t0 = time.time()
-        ens = s.emulate_sim(sim, start_year=start, n_members=args.n_members, esm_id=esm_id,
-                            steps=args.steps, seed=args.seed, progress=False)
+        esm_sample = args.esm_sample if s.model.gaussian else "mean"
+        ens, forced = s.emulate_sim(sim, start_year=start, n_members=args.n_members,
+                                    esm_id=esm_id, steps=args.steps, seed=args.seed,
+                                    esm_sample=esm_sample, return_forced=True,
+                                    progress=False, slow_state=args.slow_state)
         secs = time.time() - t0
         emu = np.repeat(sim[None, 1:], args.n_members, axis=0)
         emu[:, :, 12 * start:] = ens
+        extra = {}
+        if forced is not None:
+            fm = np.full(sim[1:].shape, np.nan, np.float32)
+            fm[:, 12 * start:] = forced.mean(0)
+            extra["forced"] = fm
+        if args.rnn_teacher_forcing:
+            e_tf = s.emulate_sim(sim, start_year=start, n_members=args.n_members,
+                                 esm_id=esm_id, steps=args.steps, seed=args.seed,
+                                 rnn_teacher_forcing=True, progress=False)
+            x = np.repeat(sim[None, 1:], args.n_members, axis=0)
+            x[:, :, 12 * start:] = e_tf
+            extra["emu_tf"] = x.astype(np.float32)
+        if args.prior_samples and s.model.gaussian:
+            e_pr = s.emulate_sim(sim, start_year=start, n_members=args.prior_samples,
+                                 esm_id=esm_id, steps=args.steps, seed=args.seed + 99,
+                                 esm_sample="prior", progress=False)
+            x = np.repeat(sim[None, 1:], args.prior_samples, axis=0)
+            x[:, :, 12 * start:] = e_pr
+            extra["emu_prior"] = x.astype(np.float32)
 
         starts = []
         for st in parse_starts(args.start_years):
@@ -144,12 +189,22 @@ def main() -> None:
             if first <= st < Y - 5 and st not in starts:
                 starts.append(st)
         C = sim.shape[0] - 1
-        robust = np.full((len(starts), args.robust_members, C, Y), np.nan, np.float32)
-        for k, st in enumerate(starts):
-            e = s.emulate_sim(sim, start_year=st, n_members=args.robust_members,
-                              esm_id=esm_id, steps=args.steps, seed=args.seed + 1 + k,
-                              progress=False)
-            robust[k, :, :, st:] = annual(e)
+        modes = [m_ for m_ in split(args.start_test_modes)
+                 if m_ == "history" or (cfg.data.features_from_record_start
+                                        and cfg.data.p_truncate_history > 0)]
+        for mode in modes:
+            robust = np.full((len(starts), args.robust_members, C, Y), np.nan, np.float32)
+            for k, st in enumerate(starts):
+                e = s.emulate_sim(sim, start_year=st, n_members=args.robust_members,
+                                  esm_id=esm_id, steps=args.steps, seed=args.seed + 1 + k,
+                                  progress=False, slow_state=mode)
+                robust[k, :, :, st:] = annual(e)
+            extra["robust_annual" if mode == "history" else f"robust_annual_{mode}"] = robust
+        if s.model.state_est is not None and starts:
+            chk = [s.state_check(sim, st, esm_id) for st in starts]
+            extra["state_labels"] = np.asarray(chk[0][0])
+            extra["state_est"] = np.stack([c_[1] for c_ in chk]).astype(np.float32)
+            extra["state_true"] = np.stack([c_[2] for c_ in chk]).astype(np.float32)
         print(f"[infer]   main {secs:.0f}s, robustness starts {starts} done "
               f"({time.time() - t0:.0f}s total)", flush=True)
 
@@ -158,8 +213,8 @@ def main() -> None:
             os.path.join(out_dir, fn), sim=sim, ref=ref, emu=emu.astype(np.float32),
             start=start, ctx_years=cfg.data.ctx_years, esm_ctx_years=cfg.data.esm_ctx_years,
             held_out=held_out, esm_id=-1 if esm_id is None else esm_id, seconds=secs,
-            robust_starts=np.asarray(starts, dtype=int), robust_annual=robust,
-            n_tas=cfg.data.n_tas, n_pr=cfg.data.n_pr)
+            robust_starts=np.asarray(starts, dtype=int),
+            n_tas=cfg.data.n_tas, n_pr=cfg.data.n_pr, **extra)
         meta["files"][model] = fn
 
     # ---- ESM embeddings ------------------------------------------------------
